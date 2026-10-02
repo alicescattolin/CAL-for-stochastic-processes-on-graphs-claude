@@ -1,0 +1,1805 @@
+# FUNCTIONS GrOU model
+
+
+# packages ----------------------------------------------------------------
+
+library(Matrix)
+library(tsDyn)
+library(psych)                                   # for trace of a matrix
+library(dplyr)
+library(future.apply)
+library(progressr)
+
+
+
+
+format_dec_for_filename <- function(x, digits = 4) {
+  s <- sprintf(paste0("%.", digits, "f"), x)   # fixed decimal places -- consistent every time
+  s <- sub("0+$", "", s)                       # strip trailing zeros
+  s <- sub("\\.$", "", s)                      # strip a now-trailing "."
+  gsub("\\.", "p", s)                          # "." -> "p"
+}
+
+
+# ---- 0. MODEL DEFINITION ----------------------------------------------
+
+# continuous model
+# dYt = - ( theta_2 I - theta_1 Abar ) Y_t dt + dL_t
+
+# exact discrete model
+# Yt = exp( - Delta Q) Y_t-1 + Zt
+
+# Euler's discretization
+# Yt = [ ( 1- theta_2 Delta)I - theta_1 Delta Abar ] Y_t-1 + Lt - L_t-1
+
+
+# ---- 1. SIMULATION ----------------------------------------------
+
+grou_sim <- function(nT, Delta, theta, W, rand.gen, y0 = NULL, method, ...){
+  
+  #   *nT*          : scalar               number of time points to sim
+  #   *Delta*       : scalar               time step size = 1 / sampling freq
+  #   *theta*       : [ 2 x 1 ]            parameter (theta_1, theta_2)
+  #   *W*           : [ n x n ]            graph adjacency matrix
+  #                                         n = number of nodes
+  #   *rand.gen*    : function             random generator for the innovation term, called as
+  #                                        rand.gen(n*nT, ...); e.g. rand.gen = rnorm
+  #                                        (doc FIXED: previously listed a stale *sigmaeps* arg
+  #                                        that isn't in the signature)
+  #   *y0*          : NULL or [ n x 1 ]    initial point of the process
+  #                                        if null, initialized randomly (normal)
+  #   *method*      : character            discretization type; either "exact" or "euler" or "var"
+  
+  
+  # build Q
+  n <- nrow(W)
+  Abar <- (rowSums(W)^(-1) %>% diag()) %*% W
+  Q = theta[2] * diag(1, n) + theta[1] * Abar
+  
+  
+  # initilization
+  eps = rand.gen(n*nT,...) %>% matrix(nrow = n, ncol = nT, byrow = TRUE)
+  y <- matrix(NA, nrow = n, ncol = nT)
+  if(is.null(y0))
+    y0 = rnorm(n)   # FIXED: was rnorm(nt) -- `nt` is undefined, `n` is nrow(W)
+    
+  
+  # exact simulation
+  if(method == "exact"){
+    phi <- expm(- Delta * Q) %>% as.matrix()
+   
+    y[,1] = phi %*% y0 + sqrt(Delta)*eps[,1]
+    for(t in 2:nT)
+        y[,t] = phi %*% y[,(t-1)] + sqrt(Delta)*eps[,t]
+    
+  }
+  
+  # euler simulation
+  if(method == "euler"){
+    
+    y[,1] = y0 - Delta * Q %*% y0 + sqrt(Delta)*eps[,1]
+    for(t in 2:nT)
+      y[,t] = y[,(t-1)] - Delta * Q %*% y[,(t-1)] + sqrt(Delta)*eps[,t]
+  }
+  
+  # NOTE: method == "var" ignores `rand.gen` entirely -- VAR.sim() draws its own Gaussian
+  # innovations from `varcov` below, so the innovation distribution silently differs from
+  # the "exact"/"euler" branches whenever rand.gen != rnorm. The `eps` computed above is also
+  # unused in this branch.
+  # VAR simulation
+  if(method == "var"){
+    phi <- expm(- Delta * Q) %>% as.matrix()
+    
+    y = VAR.sim(phi, n = nT, lag = 1, include = "none", starting = y0,
+                varcov = diag(rep(Delta,n)))
+    y = t(y)
+  }
+  
+  return(y)
+}
+
+c_grou_sim <- function(nT, Delta, R, vec.r=NULL, gamma, rand.gen, y0 = NULL, method, ...){
+
+  #   *nT*          : scalar               number of time points to sim
+  #   *Delta*       : scalar               time step size = 1 / sampling freq
+  #   *R*           : [ n^2 x q ]          matrix of parameter constraints, q is the number of free parameters
+  #   *vec.r*       : [ n^2 x 1 ]          vector of parameter shift ; if NULL, it's set to zero
+  #                                        (doc FIXED: was labeled *r*, doesn't match the vec.r arg)
+  #   *gamma*       : [ q x 1 ]            unconstrained parameters
+  #   *rand.gen*    : function             random generator for the innovation term
+  #   *y0*          : [ n x 1 ]            initial point of the process; if NULL, it's set to zero
+  #   *method*      : character            discretization type; either "exact" or "euler" or "var"
+  
+
+  # build Q
+  n <- sqrt(nrow(R))
+  if(is.null(vec.r)){
+    vec.r = rep(0,n^2)
+  }
+  kappa = R %*% gamma + vec.r
+  Q = matrix(kappa, nrow = n)
+  
+  
+  # initilization
+  eps = rand.gen(n*nT,...) %>% matrix(nrow = n, ncol = nT, byrow = TRUE)
+  y <- matrix(NA, nrow = n, ncol = nT)
+  if(is.null(y0))
+    y0 = rep(0, n)
+  
+  
+  # exact simulation
+  if(method == "exact"){
+    phi <- expm(- Delta * Q) %>% as.matrix()
+    
+    y[,1] = phi %*% y0 + sqrt(Delta)*eps[,1]
+    for(t in 2:nT)
+      y[,t] = phi %*% y[,(t-1)] + sqrt(Delta)*eps[,t]
+    
+  }
+  
+  # euler simulation
+  if(method == "euler"){
+    
+    y[,1] = y0 - Delta * Q %*% y0 + sqrt(Delta)*eps[,1]
+    for(t in 2:nT)
+      y[,t] = y[,(t-1)] - Delta * Q %*% y[,(t-1)] + sqrt(Delta)*eps[,t]
+  }
+  
+  # NOTE: method == "var" ignores `rand.gen` entirely -- VAR.sim() draws its own Gaussian
+  # innovations from `varcov` below, so the innovation distribution silently differs from
+  # the "exact"/"euler" branches whenever rand.gen != rnorm. The `eps` computed above is also
+  # unused in this branch.
+  # VAR simulation
+  if(method == "var"){
+    phi <- expm(- Delta * Q) %>% as.matrix()
+    
+    y = VAR.sim(phi, n = nT, lag = 1, include = "none", starting = y0,
+                varcov = diag(rep(Delta,n)))
+    y = t(y)
+  }
+  
+  return(y)
+}
+
+conditional_expectation <- function(M, theta, Delta, nT, W, sigmaeps, method, y0){
+  
+  #   *M*           : scalar               number of indep trajectories
+  #   *theta*       : [ 2 x 1 ] vector     (theta1, theta2)
+  #   *Delta*       : scalar               time interval
+  #   *nT*          : scalar               number of time points to use
+  #   *W*           : [ n x n ] matrix     adjacency matrix
+  #   *sigmaeps*    : scalar               variance of the error term (diag matrix)
+  #   *y0*          : NULL or [ n x 1 ]    initial point of the process
+  #                                        if null, initialized randomly (normal)
+  #   *method*      : character            discretization type; either "exact" or "euler"
+  
+  # NOTE (3 things worth checking before trusting this function):
+  #  1. grou_sim()'s 5th positional argument is `rand.gen`, a *function* (see grou_sim()'s doc) --
+  #     but `sigmaeps` here is documented as a *scalar* variance. As written this passes a scalar
+  #     where grou_sim() expects something it can call as rand.gen(n*nT, ...), which will error.
+  #     If you want to keep a scalar-variance interface here, wrap it first, e.g.
+  #     rand.gen <- function(n, ...) rnorm(n, sd = sqrt(sigmaeps)), and pass that instead.
+  #  2. This function's own `method` argument is never used -- the call below hardcodes
+  #     method = "exact" regardless of what's passed in.
+  #  3. This function's own `y0` argument is never used either -- it's always overridden to
+  #     rep(0,n) in the call below.
+  n = nrow(W)
+  
+  # smaller step to simulate the trajectories
+  delta = Delta / nT
+  
+  # simulate M trajectories
+  y_sim = list()
+  for(i in 1:M)
+    y_sim[[i]] = grou_sim(nT, delta, theta, W, sigmaeps, method = "exact",
+                          y0 = rep(0,n))
+  
+  # compute the approximated conditional expectation
+  last_columns = sapply(y_sim, function(mat) mat[,ncol(mat)])
+  return(last_columns %>% rowMeans())
+}
+
+
+# ---- 2. ESTIMATION -- theta = (theta1, theta2)  ----------------------------------------------
+
+GrOU_ls <- function(theta, datas, Delta, Abar){
+  
+  #   *theta*       : [ 2 x 1 ]  vector    theta = c(theta_1, theta_2)
+  #   *datas*       : [ n x nT ] matrix    observed time series
+  #   *Delta*       : scalar               time step size = 1 / sampling freq
+  #   *Abar*        : [ n x n ]  matrix    row normalized adjacency matrix
+  #
+  # OUTPUT
+  #   scalar: least-squares objective sum_t (Y_t - phi Y_{t-1})'(Y_t - phi Y_{t-1}); minimize
+  #   this over theta (e.g. with optim()) to get the unconstrained LS estimator.
+  
+  
+  n = nrow(Abar)
+  nT = dim(datas)[2]
+  
+  # build phi
+  Q = theta[2] * diag(1, n) + theta[1] * Abar
+  phi <- expm(- Delta * Q) %>% as.matrix()
+  
+  vec <- c(0, rep(NA, nT-1))
+  
+  for(i in 2:nT)
+    vec[i] = t(datas[,i] - phi %*% datas[,i-1]) %*% (datas[,i] - phi %*% datas[,i-1])
+  
+  return(sum(vec))
+}
+
+fn<- function(theta, datas, Delta, Abar, norm = TRUE, log_norm = FALSE){
+  
+  #   *theta*       : [ 2 x 1 ]  vector    theta = c(theta_1, theta_2)
+  #   *datas*       : [ k x nT ] matrix    observed time series
+  #   *Delta*       : scalar               time step size = 1 / sampling freq
+  #   *Abar*        : [ k x k ]  matrix    row normalized adjacency matrix
+  #   *norm*        : logical              if TRUE, return the norm of (theta1, theta2)
+  
+  k = dim(datas)[1]
+  nT = dim(datas)[2]
+  
+  # build phi
+  Q = theta[2] * diag(1, k) + theta[1] * Abar
+  phi <- expm(- Delta * Q) %>% as.matrix()
+
+  f1 = c(0, rep(NA, nT-1))
+  f2 = c(0, rep(NA, nT-1))
+  
+  Abar.phi = Abar %*% phi
+  for(i in 2:nT){
+    f1[i] = - t(Delta * Abar.phi %*% datas[,(i-1)]) %*% (datas[,i] - phi %*% datas[,(i-1)])
+    f2[i] = - t(Delta * phi %*% datas[,(i-1)]) %*% (datas[,i] - phi %*% datas[,(i-1)])
+  }
+
+  fn_vec = c(sum(f1), sum(f2))
+  
+  if(norm){
+    if(log_norm) return(log(t(fn_vec) %*% fn_vec))
+    else return(t(fn_vec) %*% fn_vec)
+  } else
+    return(fn_vec)
+  
+}
+
+fn_2 = function(theta1, theta2, datas, Delta, Abar, norm = TRUE){
+  # Convenience wrapper around fn() taking theta1/theta2 separately (e.g. for outer()/optimizers
+  # that want scalar arguments rather than a length-2 vector). See fn() for full parameter docs.
+  # NOTE: doesn't expose log_norm, so this always calls fn() with its default log_norm = FALSE.
+  #
+  # OUTPUT: scalar (norm = TRUE) or [ 2 x 1 ] vector (norm = FALSE) -- see fn().
+  
+  theta = c(theta1, theta2)
+  
+  out = fn(theta, datas, Delta, Abar, norm)
+  
+  return(out %>% as.numeric())
+}
+
+
+
+
+# ---- 3. ESTIMATION -- cMEF / CL / CAL  -----------------------------------
+
+#    mef_gauss_newton() : constrained/unpenalized estimator
+#    also used internally to get the initial
+#    fit that adaptive weights are derived from.
+#
+#    cal_mef_admm() : constrained+penalized and constrained+adaptive (when weights = TRUE).
+
+constrained_mef <- function(gamma, datas, Delta, R, vec.r=0, fast = TRUE){
+  
+  # INPUTS
+  #   *gamma*       : [ q x 1 ]    vector    unconstrained parameters
+  #   *datas*       : [ k x nT ]   matrix    observed time series
+  #   *Delta*       : scalar                 time step size = 1 / sampling freq
+  #   *R*           : [ k^2 x q ]  matrix    matrix of parameter constraints
+  #   *vec.r*       : [ k^2 x 1 ]  vector    vector of parameter shift ; default is zero
+  #
+  # OUTPUT
+  #   [ q x 1 ] vector: the martingale estimating function evaluated at gamma (its root in gamma
+  #   is the unconstrained MEF estimator; cal_mef_admm()/mef_gauss_newton() solve a penalized /
+  #   constrained version of the same equation).
+    
+  k = dim(datas)[1]
+  nT = dim(datas)[2]
+  q = length(gamma)
+  
+  # build phi
+  kappa = R %*% gamma + vec.r
+  Q = matrix(kappa, nrow = k)
+  phi <- expm(- Delta * Q) %>% as.matrix()
+  
+  
+  cond.exp = phi %*% datas[,1:(nT-1)]
+  cond.res = datas[,(2:nT)] - cond.exp
+  
+  if(!fast){
+    cond.res = cbind(rep(0, k), cond.res)
+    
+    # compute the weights
+    R.mat <- do.call(rbind, lapply(1:q, function(j) matrix(R[,j], nrow = k)))  # (q*k x k)
+    R.mat.weights = Delta * R.mat %*% cond.exp
+    
+    # compute f
+    f <- sapply(2:nT, function(t) {
+      matrix(R.mat.weights[, t-1], nrow = q, ncol = k, byrow=TRUE) %*% cond.res[, t]
+    })
+    fn_vec = rowSums(f)
+  } else {
+    M <- tcrossprod(cond.res, cond.exp)         # k x k, replaces R.mat + the sapply loop
+    fn_vec <- Delta * crossprod(R, as.vector(M))
+  }
+  
+  return(as.numeric(fn_vec))
+  
+}
+
+
+
+loss_cmef <- function(gamma, Y, Delta, R, vec.r = NULL, norm = TRUE, log_norm = FALSE){
+  
+  #   *gamma*       : [ q x 1 ]  vector        unconstrained parameters
+  #   *Y*           : [ k x nT ] matrix        observed time series
+  #   *Delta*       : scalar                   time step size = 1 / sampling freq
+  #   *R*           : [ k^2 x q ] matrix        matrix of parameter constraints
+  #   *vec.r*       : NULL or [ k^2 x 1 ]       vector of parameter shift; if NULL, set to zero
+  #   *norm*        : logical                   if TRUE, return the (squared) L2 norm of constrained_mef(...)
+  #   *log_norm*    : logical                   if TRUE (and norm == TRUE), return its log instead
+  #
+  # OUTPUT
+  #   scalar: sum(constrained_mef(gamma, Y, Delta, R, vec.r)^2), or its log if log_norm = TRUE.
+  #   This is the objective cal_mef_admm() minimizes (via optim/Gauss-Newton) to get the initial
+  #   unconstrained fit used for adaptive weights.
+  
+
+  f <- constrained_mef(gamma, Y, Delta, R, vec.r)
+  
+  fn_l2norm = sum(f^2)
+  
+  # NOTE: rewritten from ifelse(log_norm, return(...), return(...)) -- see the comment in fn()
+  if(log_norm) return(log(fn_l2norm))
+  else return(fn_l2norm)
+}
+
+apply_IC <- function(Rmat, C, d) {
+  #   *Rmat*   : [ d^2 x N ] matrix   N columns, each the column-major vectorization of a d x d matrix
+  #   *C*      : [ d x d ]   matrix   left-multiplier
+  #   *d*      : scalar               number of nodes
+  #
+  # OUTPUT
+  #   [ d^2 x N ] matrix whose i-th column is vec(C %*% Ri), Ri = matrix(Rmat[,i], nrow = d).
+  #   Implements the action of (I_N %x% C) on each column of Rmat without forming the Kronecker
+  #   product explicitly.
+  N <- ncol(Rmat)
+  flat <- matrix(Rmat, nrow = d, ncol = d * N)
+  CR   <- C %*% flat
+  matrix(CR, nrow = d^2, ncol = N)
+}
+
+apply_DI <- function(Rmat, D, d) {
+  #   *Rmat*   : [ d^2 x N ] matrix   N columns, each the column-major vectorization of a d x d matrix
+  #   *D*      : [ d x d ]   matrix   right-multiplier
+  #   *d*      : scalar               number of nodes
+  #
+  # OUTPUT
+  #   [ d^2 x N ] matrix whose i-th column is vec(Ri %*% D), Ri = matrix(Rmat[,i], nrow = d).
+  #   Implements the action of (D' %x% I_d) on each column of Rmat without forming the Kronecker
+  #   product explicitly.
+  N <- ncol(Rmat)
+  Rarr  <- array(Rmat, dim = c(d, d, N))
+  Rperm <- aperm(Rarr, c(1, 3, 2))
+  flat  <- matrix(Rperm, nrow = d * N, ncol = d)
+  RD    <- flat %*% D
+  RDarr <- aperm(array(RD, dim = c(d, N, d)), c(1, 3, 2))
+  matrix(RDarr, nrow = d^2, ncol = N)
+}
+
+compute_jac_mat <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0, compute = "fast"){
+  #   *gamma*    : [ q x 1 ]    vector    unconstrained parameters
+  #   *Y*        : [ d x nT ]   matrix    observed time series
+  #   *Delta*    : scalar                 time step size = 1 / sampling freq
+  #   *R*        : [ d^2 x q ]  matrix    matrix of parameter constraints
+  #   *R_sparse* : sparse matrix; if NULL, the dense matrix is used
+  #   *vec.r*    : NULL or [ d^2 x 1 ]     vector of parameter shift; default is zero
+  #   *compute*  : "fast" (default) or "base" -- both should return the same [ q x q ] matrix;
+  #                "base" is the direct double loop (slower, useful to sanity-check "fast" on a
+  #                small example), "fast" avoids explicit Kronecker products via apply_IC/apply_DI.
+  #
+  # OUTPUT
+  #   [ q x q ] matrix: the Jacobian of constrained_mef(gamma, Y, Delta, R, vec.r) with respect to gamma.
+
+  d = nrow(Y)
+  nT = ncol(Y)
+  q = length(gamma)
+  
+  # build phi
+  kappa = (R %*% gamma)[,,drop = TRUE] + vec.r
+  Q = matrix(kappa, nrow = d)
+  phi <- expm(- Delta * Q) %>% as.matrix()
+  
+  
+  #Xlag <- Y[, 1:(nT-1)]            
+  #ybold <- Y[, 2:nT]
+  #PhiXlag <- phi %*% Xlag
+  #resid    <- ybold - PhiXlag
+  
+  
+  # compute cond.expectation and residuals
+  cond.exp = phi %*% Y[,1:(nT-1)]
+  cond.res = Y[,(2:nT)] - cond.exp
+
+  
+  if(compute == "base"){
+  Jac = matrix(NA, nrow = q, ncol = q)
+  
+  for(i in 1:q){
+    for(j in 1:q){
+      
+      add.t = numeric()
+      add.t[1] = 0
+      
+      Ri = matrix(R[,i], nrow = d)
+      Rj = matrix(R[,j], nrow = d)
+      
+      for(t in 2:nT)
+        add.t[t] = - t(Ri %*% Rj %*% cond.exp[,t-1]) %*% cond.res[,t-1] + t(Ri %*% cond.exp[,t-1]) %*% Rj %*% cond.exp[,(t-1)]
+      
+      Jac[i,j] = sum(add.t)
+    }
+  }
+  }
+  
+  
+  if(compute == "fast"){
+    C <- cond.res %*% t(cond.exp)
+    D <- cond.exp %*% t(cond.exp)
+    
+    IC <- apply_IC(R, C, d)
+    DI <- apply_DI(R, D, d)
+    
+    if(is.null(R_sparse))
+      Jac  <- crossprod(R, IC + DI)
+    else{
+      Jac  <- crossprod(R_sparse, IC + DI)
+      Jac <- as.matrix(Jac)
+    }
+  }
+  
+  return(Delta^2 * as.matrix(Jac))
+}
+
+d_loss_mef_constrained <- function(gamma, Y, Delta, R, vec.r=0,
+                                   return.grad = TRUE, log_norm = FALSE,
+                                   compute.jac = "fast"){
+  
+  
+  
+  k = dim(Y)[1]
+  nT = dim(Y)[2]
+  q = length(gamma)
+  
+  # evaluate mef
+  f <- constrained_mef(gamma, Y, Delta, R, vec.r)
+  
+  
+  # evaluate jacobian
+  Jac = compute_jac_mat(gamma, Y, Delta, R, vec.r, compute = compute.jac)   # faster but a bit imprecise
+
+  # compute gradient
+  if(log_norm)
+    grad = 2*t(Jac)%*%f / (sum(f^2))
+  else
+    grad = 2*t(Jac)%*%f
+  
+  
+  # return
+  if(return.grad) return(grad)
+  else return(list(grad = 2*t(Jac)%*%f, Jac = Jac))
+  
+}
+
+gamma_update <- function(gamma_k, J_k, resid_k, R, RtR = NULL,
+                         z_k, u_k, rho,
+                         damping = 1e-8, max_damping_tries = 3, damping_growth = 10,
+                         eigen_lhs = FALSE,
+                         info=TRUE) {
+  
+  # One Gauss-Newton / ADMM gamma-update step: solve
+  #   (J'J + rho * R'R) gamma = J' b_k + rho * R'(z_k - u_k),  b_k = J_k %*% gamma_k - resid_k
+  #
+  #   *gamma_k*    : [ q x 1 ]   vector    current gamma iterate
+  #   *J_k*        : [ q x q ]   matrix    Jacobian at gamma_k (see compute_jac_mat())
+  #   *resid_k*    : [ q x 1 ]   vector    constrained_mef(gamma_k, ...) residual at gamma_k
+  #   *R*          : [ d^2 x q ] matrix    constraints matrix
+  #   *RtR*        : [ q x q ]   matrix    R'R
+  #   *z_k*, *u_k* : [ d^2 x 1 ] vectors  current ADMM auxiliary/dual variables
+  #   *rho*        : scalar                ADMM penalty parameter (0 recovers plain Gauss-Newton,
+  #                                        as used by mef_gauss_newton())
+  #   *damping*    : scalar                Levenberg-Marquardt style ridge added to the linear
+  #                                        system for numerical stability
+  #   *info*       : logical               if TRUE, print the lhs matrix's minimum eigenvalue
+  #
+  # OUTPUT
+  #   [ q x 1 ] vector: updated gamma.
+  
+
+  q   <- ncol(R)
+  d   <- damping
+  
+  Jt.J = crossprod(J_k)
+  
+  if(is.null(RtR))
+    RtR <- crossprod(R)
+
+  
+  b_k = -resid_k + J_k %*% gamma_k
+  rhs <- crossprod(J_k, b_k) + rho * crossprod(R, (z_k - u_k))            
+  
+  # solve linear system using Cholesky decomposition
+  # lhs.chol = chol(lhs) -- since it breaks if lhs is not PD, use tryCatch to manage errors
+  
+  for (try in seq_len(max_damping_tries)) {
+    lhs <- Jt.J + rho * RtR + d * diag(q) # small damping for numerical safety (Levenberg-Marquardt style); harmless
+    # if lhs is already well conditioned
+    lhs.chol <- tryCatch(chol(lhs), error = function(e) NULL)
+    
+    if (!is.null(lhs.chol)) {
+      if (try > 1 && info)
+        cat(sprintf("\n gamma_update: lhs not PD at damping = %.2e; recovered after increasing damping to %.2e (try %d/%d)",
+                    damping, d, try, max_damping_tries))
+      break
+    }
+    d <- d * damping_growth
+  }
+  
+  if(eigen_lhs){
+    lhs_eig_val = eigen(lhs, only.values = TRUE)$values
+    
+    if(info)
+      cat("\n the minimum eigenvalue of the lhs is: ", min(lhs_eig_val))
+    
+  } else
+    lhs_eig_val = NULL
+  
+  
+  
+  
+  if (is.null(lhs.chol)) {
+    if (info)
+      cat(sprintf("\n gamma_update: lhs still not PD after %d damping increases (up to %.2e) -- falling back to pseudo-inverse solve",
+                  max_damping_tries, d))
+    gamma <- MASS::ginv(lhs) %*% rhs
+    return(list(gamma = as.numeric(gamma), lhs_eig_val = NULL))
+  }
+  
+  l = forwardsolve(t(lhs.chol), rhs)
+  gamma <- backsolve(lhs.chol, l)   
+  
+  return(list(gamma = gamma, lhs_eig_val = lhs_eig_val))
+
+}
+
+mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, maxiter=100,
+                             eps_rel = 1e-8, eps_abs = 1e-8){
+
+  # Solves the (constrained, unpenalized) martingale estimating equations for gamma via
+  # Gauss-Newton -- equivalent to cal_mef_admm() with lambda = 0 (no penalty terms).
+  #
+  #   *Y*        : [ d x nT ]   matrix    observed time series
+  #   *R*        : [ d^2 x q ]  matrix    matrix of parameter constraints
+  #   *RtR*      : [ q x q ]    matrix    R'R
+  #   *R_sparse* : R as sparse matrix     if NULL, the dense matrix is used to compute Jk
+  #   *vec.r*    : NULL or [ d^2 x 1 ]    vector of parameter shift; if NULL, set to zero
+  #   *Delta*    : scalar                 time step size = 1 / sampling freq
+  #   *maxiter*  : scalar                 number of Gauss-Newton iterations (no convergence
+  #                                       check here -- always runs the full maxiter)
+  #
+  # OUTPUT
+  #   list(gamma = [ q x 1 ] final estimate,
+  #        gamma.hist = [ q x maxiter ] history of iterates,
+  #        r_norm = [ maxiter ] vector, sum((gamma - gamma_prev)^2) at each iteration)
+  
+
+  d  <- nrow(Y)
+  nT <- dim(Y)[2]
+  q  <- ncol(R)
+  
+  if(is.null(RtR)) RtR <- crossprod(R)
+
+  if(is.null(R_sparse) && mean(R!=0) < 0.1)
+    R_sparse <- Matrix::Matrix(R, sparse = TRUE)
+  
+  
+  # Initialize
+  gamma <- rep(0, q)
+  gamma.hist <- matrix(0, nrow = q, ncol = maxiter)
+  r_norm <- numeric()
+  
+
+  
+  for (k in 1:maxiter) {
+    #cat("\n iter : ", k)
+    gamma_k <- gamma
+    gamma.hist[,k] <- gamma_k
+    
+    
+    # gamma-update
+    J_k <- compute_jac_mat(gamma_k, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r)
+    resid_k <- constrained_mef(gamma_k, Y, Delta, R, vec.r)
+    gamma <- gamma_update(gamma_k, J_k, resid_k, R, RtR = RtR,
+                          z_k = rep(0, d^2), u_k = rep(0, d^2), rho = 0,
+                          damping = 1e-8, info = FALSE)$gamma
+    
+    r_norm[k] <- sum((gamma - gamma_k)^2)
+    delta_k <- eps_rel * sum(gamma_k^2) + eps_abs
+    if (r_norm[k] < delta_k) {
+      gamma.hist <- gamma.hist[, 1:k, drop = FALSE]
+      r_norm <- r_norm[1:k]
+      break
+    }
+  }
+  
+  return(list(gamma = gamma, gamma.hist = gamma.hist, r_norm = r_norm, niter = k))
+  
+  
+    
+}
+
+
+compute_adaptive_weights <- function(kappahat,
+                                     weight_eps = 1e-6, rho_adapt = 1){
+  
+  weights <- as.numeric((abs(kappahat) + weight_eps)^(-rho_adapt))
+  
+  return(weights)
+  
+}
+
+cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0.1,
+                         lambda = 1, rho = 1,
+                         fit_adapt = FALSE,
+                         rho_adapt = 1,
+                         weight_eps = 1e-6,
+                         maxiter.mef = 100,
+                         damping = 0,
+                         gamma_update_eigen_lhs = FALSE, Jk_eigen = FALSE,
+                         maxiter = 100,
+                         verbose = FALSE,
+                         abstol = 1e-6, reltol = 1e-6,
+                         br = FALSE){
+  
+  if(br) browser()
+
+  # INPUTS
+  #  * Y *         [ n.nodes x n.obs ]   observed time series
+  #  * R *         [ n.nodes^2 x q ]     matrix of parameter constraints, q = number of free
+  #                                      parameters (doc FIXED: previously stated the transposed
+  #                                      [q x n.nodes^2], inconsistent with every call site, e.g.
+  #                                      R %*% gamma requires ncol(R) == q)
+  #  * RtR *       [ q x q ]             R'R
+  #  * R_sparse *  R as sparse matrix    if NULL, the dense matrix is used to compute Jk
+  #  * vec.r *     [ n.nodes^2 x 1 ]     vector of parameter shift; default is zero
+  #  * Delta *     scalar                time step size = 1 / sampling freq
+  #  * lambda *    scalar                L1 penalty strength on R %*% gamma (>= 0)
+  #  * rho *       scalar                ADMM penalty parameter
+  #  * fit_adapt * FALSE, TRUE, or       FALSE: no adaptive weighting (w_diag = I).
+  #                [ n.nodes^2 x 1 ]     TRUE: adaptive weights are estimated from Y via an
+  #                vector                unconstrained (Gauss-Newton) fit, then rho_adapt is
+  #                                      applied (adaptive lasso). Fixed vector: first steg fit
+  #                                      (not weights).
+  #  * rho_adapt *  scalar               adaptive-lasso exponent applied to the Gauss-Newton fit
+  #                                      when weights == TRUE (ignored otherwise)
+  #  * weight_eps * scalar               floor added before the adaptive weight's
+  #                                      negative power, weights = (abs(R %*% gamma.mef) + weight_eps)
+  #                                      ^(-rho_adapt). Needed because R often has structural zero
+  #                                      entries (e.g. non-edges of a graph), which makes some
+  #                                      entries of R %*% gamma.mef exactly 0 regardless of gamma --
+  #                                      raising 0 to a negative power gives Inf, which then makes
+  #                                      w_diag (and the whole ADMM linear system) blow up. Confirmed
+  #                                      this actually happens on a plain 4-node ring graph, not just
+  #                                      pathological inputs -- see the note further down.
+  #  * damping *   scalar                Levenberg-Marquardt style damping added to the gamma-update
+  #                                      linear system, for numerical stability
+  #  * maxiter *   scalar                maximum number of ADMM iterations
+  #  * abstol, reltol * scalars          absolute/relative tolerances for the primal/dual
+  #                                      residual stopping rule
+  
+  
+  # OUTPUTS
+  #  * gamma * [ q x 1 ]
+  #  * z *     [ n.nodes^2 x 1 ]
+  #  * u *     [ n.nodes^2 x 1 ]
+  
+  R <- as.matrix(R)
+  
+  d  <- nrow(Y)
+  nT <- dim(Y)[2]
+  q  <- ncol(R)
+  
+  if(is.null(RtR))
+    RtR <- crossprod(R)
+  
+  if(is.null(R_sparse) && mean(R!=0) < 0.1)
+    R_sparse <- Matrix::Matrix(R, sparse = TRUE)
+  
+  
+  # COMPUTE ADAPTIVE WEIGHTS
+  if(!isFALSE(fit_adapt)){
+    if(isTRUE(fit_adapt)){
+      gamma_adapt  <- mef_gauss_newton(Y,
+                                       R, RtR = RtR, R_sparse = R_sparse, vec.r = vec.r,
+                                       Delta = Delta,
+                                       maxiter = maxiter.mef)$gamma
+      kappa_adapt <- R %*% gamma_adapt + vec.r
+      weights <- compute_adaptive_weights(kappa_adapt,
+                                          weight_eps = weight_eps,
+                                          rho_adapt = rho_adapt)
+      w_diag = diag(as.numeric(weights))
+      if(verbose)
+        cat("\n Adaptive weights have been computed. \n")
+    } else {
+      if(length(fit_adapt) == q){
+        gamma_adapt <- fit_adapt
+        kappa_adapt <- R %*% gamma_adapt + vec.r
+      } else if(length(fit_adapt) == d^2)
+        kappa_adapt <- fit_adapt 
+        
+      weights <- compute_adaptive_weights(kappa_adapt,
+                                          weight_eps = weight_eps,
+                                          rho_adapt = rho_adapt)
+      w_diag = diag(weights)
+      if(verbose)
+        cat("\n Adaptive weights have been computed from a given estimator. \n")
+    }
+  } else{
+    w_diag = diag(d^2)
+  }
+  
+  
+  
+  # INITIALIZE
+  gamma       <- if (exists("gamma_adapt")) gamma_adapt else rep(0, q)
+  gamma.hist  <- matrix(NA, nrow = q, ncol = maxiter)
+  resids      <- matrix(NA, nrow = q, ncol = maxiter)
+  z           <- rep(0, d^2)
+  u           <- rep(0, d^2)
+  
+  if(gamma_update_eigen_lhs)
+    lhs_eig_val <- matrix(NA, nrow = q, ncol = maxiter)
+  else
+    lhs_eig_val <- NULL
+  
+  if(Jk_eigen)
+    Jk_eig_val  <- matrix(NA, nrow = q, ncol = maxiter)
+  else
+    Jk_eig_val <- NULL
+  
+  r_norm <- s_norm <- numeric()
+  
+
+  
+  # ITERATIVE ALGORITHM
+  for (k in 1:maxiter) {
+    
+    if( verbose && (k%%100)==0 )
+      cat("\n ===== iter : ", k, "  ===== \n")
+    gamma_k <- gamma
+    gamma.hist[,k] <- gamma_k
+    z_k <- z
+    u_k <- u
+    
+    # gamma-update
+    J_k <- compute_jac_mat(gamma_k, Y, Delta, R, R_sparse = R_sparse)
+    if(Jk_eigen){
+      Jk_vals <- tryCatch(
+        eigen(J_k, only.values = TRUE)$values,
+        error = function(e){
+          cat(sprintf("\n eigenvalues of Jk failed iter %d: %s", k, conditionMessage(e)))
+          NULL
+        }
+      )
+      if(is.null(Jk_vals))
+        break
+      Jk_eig_val[,k] = Jk_vals
+    }
+    
+    resid_k <- constrained_mef(gamma_k, Y, Delta, R, vec.r)
+    resids[,k] <- resid_k
+    
+    gamma_upd <- tryCatch(
+      gamma_update(gamma_k, J_k, resid_k, R, RtR = RtR, z_k, u_k, rho, damping = damping,
+                   info = (verbose && (k%%100)==0), eigen_lhs = gamma_update_eigen_lhs),
+      error = function(e) {
+        cat(sprintf("\n gamma_update failed at iter %d: %s", k, conditionMessage(e)))
+        list(gamma = NULL, lhs_eig_val = NA)   # same fields as the success path
+      }
+    )
+    gamma           <- gamma_upd$gamma
+    if (is.null(gamma)) {
+      #cat(sprintf("\n gamma_update failed at iter %d -- stopping early, keeping last valid gamma", k))
+      gamma <- gamma_k
+      break
+    }
+    if(gamma_update_eigen_lhs){
+      if(is.null(gamma_upd$lhs_eig_val))
+        break
+      lhs_eig_val[,k] <- gamma_upd$lhs_eig_val
+    }
+    
+    
+    # z-update: MODIFIED for D x >= 0 constraint
+    z <- pmax(R %*% gamma + u_k - lambda / rho * weights, 0)
+    
+    # u-update (dual)
+    u <- u_k + R %*% gamma - z
+    
+    # Residuals
+    r_norm[k] <- sqrt(sum(((R %*% gamma) - z)^2))
+    #s_norm[k] <- rho * sqrt(sum((D %*% x - (D %*% x_old))^2))
+    s_norm[k] <- rho * sqrt(sum((crossprod(R, z - z_k))^2))
+    
+    
+    # Convergence check
+    #if (r_norm[k] < abstol || r_norm[k] / max(1, sqrt(sum(z^2))) < reltol) break
+    eps_pri  <- sqrt(d^2) * abstol + reltol * max(sqrt(sum((R %*% gamma)^2)), sqrt(sum(z^2)))
+    eps_dual <- sqrt(q) * abstol + reltol * rho * sqrt(sum(crossprod(R, u)^2))
+    
+    cond = (r_norm[k] < eps_pri && s_norm[k] < eps_dual)
+    #if(verbose && (k > 600))
+    #  print(paste0("\n k ", k, " --- cond:", r_norm[k], " < ", eps_pri , " and ", s_norm[k], " < ", eps_dual, " --- cond = ", cond))
+    
+    if (cond) break
+    
+    
+    # Updating rule for rho_admm
+    # (Zhu, 2017, An Augmented ADMM Algorithm...)
+    if(r_norm[k]/eps_pri > 10*s_norm[k]/eps_dual)
+      rho <- 2*rho
+    else if(s_norm[k]/eps_dual> 10*r_norm[k]/eps_pri)
+      rho <- rho/2
+    else
+      rho <- rho
+    
+  }
+  
+  return(list(gamma=gamma, z=z, u=u, niter=k,
+              gamma.hist = gamma.hist, lhs_eig_val = lhs_eig_val,
+              J = J_k, Jk_eig_val = Jk_eig_val, resids = resids,
+              r_norm = r_norm, s_norm = s_norm))
+}
+
+
+compute_rmse_mae <- function(cl_res_by_lambda, gamma0, lambda_seq, by_component = FALSE) {
+  
+  stopifnot(length(cl_res_by_lambda) == length(lambda_seq))
+  
+  per_lambda <- lapply(seq_along(lambda_seq), function(l) {
+    gammahat <- cl_res_by_lambda[[l]]$params$gamma   # q x Bstima
+    err <- gammahat - gamma0                          # gamma0 (length q) recycled over columns
+    
+    if (by_component) {
+      data.frame(
+        lambda    = lambda_seq[l],
+        component = seq_len(nrow(err)),
+        rmse      = sqrt(rowMeans(err^2)),   # per-component, averaged across replicates
+        mae       = rowMeans(abs(err))
+      )
+    } else {
+      data.frame(
+        lambda = lambda_seq[l],
+        rmse   = sqrt(mean(err^2)),          # pooled across components + replicates
+        mae    = mean(abs(err))
+      )
+    }
+  })
+  
+  do.call(rbind, per_lambda)
+}
+
+
+# ---- 4. CROSS-VALIDATION  -----------------------------------
+#    leave-k-out "future" splits: rolling-origin CV; never
+#    trains on data from after the point being validated
+#     fold j:  train on Y[, 1:t]            (or a fixed-size window ending at t)
+#              test  on Y[, (t+1):(t+k)]    <- always strictly in the future
+#
+
+leave_k_out_future_splits <- function(nT, min_train, k, step = NULL,
+                                      window = c("expanding", "sliding"),
+                                      gap = 0) {
+  # Build (train_idx, test_idx) column-index pairs for leave-k-out
+  # future CV.
+  #
+  # nT        : total number of time-ordered columns in Y.
+  # min_train : width of the first training block (burn-in). Must be
+  #             large enough for cal_mef_admm() to run.
+  # k         : number of consecutive future columns held out per fold.
+  # step      : how far the origin advances between folds. Defaults to
+  #             k (non-overlapping test blocks tiling the data). Use
+  #             step < k for more, overlapping folds; step > k to skip
+  #             data.
+  # window    : "expanding" -- training block always starts at column 1
+  #             and grows.
+  #             "sliding"   -- training block has fixed width min_train
+  #             and rolls forward with the origin.
+  # gap       : number of columns to skip between the end of training
+  #             and the start of the test block (0 by default).
+  #
+  # Returns a list of list(train_idx = <int vector>, test_idx = <int vector>),
+  # in chronological order.
+  
+  window <- match.arg(window)
+  if (is.null(step)) step <- k
+  stopifnot(k > 0, step > 0, min_train > 0)
+  
+  splits <- list()
+  train_end <- min_train  # last included training column (1-based, inclusive)
+  fold <- 0L
+  repeat {
+    test_start <- train_end + gap + 1L
+    test_end   <- test_start + k - 1L
+    if (test_end > nT) break
+    train_start <- if (window == "expanding") 1L else (train_end - min_train + 1L)
+    fold <- fold + 1L
+    splits[[fold]] <- list(train_idx = train_start:train_end,
+                           test_idx  = test_start:test_end)
+    train_end <- train_end + step
+  }
+  splits
+}
+
+
+
+cv_lambda_cal_mef_admm <- function(Y, lambda_grid,
+                                   R, vec.r = 0, Delta = 0.1,
+                                   rho = 1, weights = NULL, weight_eps = 1e-6, rho_adapt = 1,
+                                   damping = 0, maxiter = 100,
+                                   abstol = 1e-8, reltol = 1e-8,
+                                   min_train, k, step = NULL,
+                                   window = c("expanding", "sliding"), gap = 0,
+                                   loss_fn = NULL,
+                                   verbose = TRUE) {
+
+  #browser()
+  #   -  Y, R, vec.r, Delta, rho, weights, rho_adapt, damping, maxiter,
+  #   abstol, reltol : passed straight through to cal_mef_admm() on every
+  #   fold/lambda combination (lambda itself is swept over lambda_grid).
+  #   -  min_train, k, step, window, gap : see leave_k_out_future_splits().
+  #   -  loss_fn : function(gamma_hat, Y_test, Delta, R, vec.r) -> scalar.
+  #                Defaults as l2-norm of 1-step ahead prediction
+  #   -  verbose : print progress per fold.
+  #
+  # Returns a list with:
+  #   lambda_grid, errors (n_lambda x n_folds matrix), mean_error,
+  #   se_error, best_lambda (minimizes mean_error), lambda_1se
+  #   (glmnet-style: largest lambda within 1 SE of the best -- assumes
+  #   lambda_grid represents increasing regularization strength),
+  #   splits.
+  
+  
+  nT <- ncol(Y)
+  q <- ncol(R)
+  lambda_grid <- sort(lambda_grid)
+  window <- match.arg(window)
+  
+  if (is.null(loss_fn)) {
+    loss_fn <- cGrOU_residuals
+  }
+  
+  splits <- leave_k_out_future_splits(nT, min_train, k, step = step,
+                                      window = window, gap = gap)
+  if (length(splits) == 0)
+    stop("No folds produced -- min_train + k (+ gap) is too large relative ",
+         "to ncol(Y). Reduce min_train/k/gap or provide more data.")
+  
+  n_lambda <- length(lambda_grid)
+  n_folds  <- length(splits)
+  errors <- matrix(NA_real_, nrow = n_lambda, ncol = n_folds)
+  
+  for (j in seq_along(splits)) {
+    tr <- splits[[j]]$train_idx
+    te <- splits[[j]]$test_idx
+    Y_train <- Y[, tr, drop = FALSE]
+    Y_test  <- Y[, te, drop = FALSE]
+    
+    Y_eval <- cbind(Y_train[, ncol(Y_train), drop = FALSE], Y_test) # as input to loss_fn
+    
+    # If weights == TRUE, cal_mef_admm() recomputes adaptive weights
+    # via its own optim() call every single time it's invoked, even
+    # though those weights don't depend on lambda. Since they only
+    # depend on Y_train, you can compute them once per fold and reuse
+    # across the whole lambda grid:
+    
+    # if(isTRUE(weights)){
+    #   gamma.mef  <- tryCatch(
+    #     mef_gauss_newton(Y_train, R = R, vec.r = vec.r, Delta = Delta, maxiter = 100)$gamma,
+    #     error = function(e) {
+    #       warning(sprintf("\nfold %d: mef_gauss_newton() failed (%s); trying with rho_adaptive = 0 \n",
+    #                       j, conditionMessage(e)))
+    #     }
+    #   )
+    #   fold_weights <- (abs(R %*% gamma.mef) + weight_eps)^(-rho_adapt)
+    # } else
+    #   fold_weights = weights
+    
+    fold_weights <- weights
+    if(isTRUE(weights)){
+      fold_weights <- tryCatch({
+        gamma.mef <- mef_gauss_newton(Y_train, R, vec.r = vec.r, Delta = Delta, maxiter = 100)$gamma
+        as.numeric((abs(R %*% gamma.mef) + weight_eps)^(-rho_adapt))
+      },
+      error = function(e) {
+        warning(sprintf("\nfold %d: mef_gauss_newton() failed (%s); falling back to weights = NULL (no adaptive weighting) for this fold",
+                        j, conditionMessage(e)))
+        NULL
+      })
+    }
+    
+    
+    for (i in seq_along(lambda_grid)) {
+      lam <- lambda_grid[i]
+      fit <- tryCatch(
+        cal_mef_admm(as.matrix(Y_train), R, vec.r = vec.r, Delta = Delta,
+                     lambda = lam, rho = rho, weights = fold_weights, weight_eps = weight_eps,
+                     rho_adapt = rho_adapt, damping = damping,
+                     maxiter = maxiter, abstol = abstol, reltol = reltol),
+        error = function(e) {
+          warning(sprintf("fold %d, lambda %.4g: cal_mef_admm() failed (%s)",
+                          j, lam, conditionMessage(e)))
+          NULL
+        }
+      )
+      if (!is.null(fit)) {
+        errors[i, j] <- loss_fn(fit$gamma, Y_eval, Delta, R, vec.r)
+      }
+    }
+    
+    if (verbose) {
+      cat(sprintf(
+        "fold %d/%d: train cols [%d:%d] (%d obs), test cols [%d:%d]\n",
+        j, n_folds, min(tr), max(tr), length(tr), min(te), max(te)
+      ))
+    }
+  }
+  
+  mean_error <- rowMeans(errors, na.rm = TRUE)
+  n_valid    <- rowSums(!is.na(errors))
+  se_error   <- apply(errors, 1, function(r) sd(r, na.rm = TRUE)) / sqrt(n_valid)
+  
+  best_idx <- which.min(mean_error)
+  best_lambda <- lambda_grid[best_idx]
+  
+  threshold  <- mean_error[best_idx] + se_error[best_idx]
+  within_1se <- which(mean_error <= threshold)
+  lambda_1se <- lambda_grid[max(within_1se)]  # largest lambda = most regularized
+    
+  
+  list(
+    lambda_grid = lambda_grid,
+    errors      = errors,
+    mean_error  = mean_error,
+    se_error    = se_error,
+    best_lambda = best_lambda,
+    lambda_1se  = lambda_1se,
+    splits      = splits
+  )
+}
+
+
+
+cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
+                       vec.r = 0, Delta = 0.1,
+                       rho = 1, fit_adapt = TRUE, weight_eps = 1e-6,
+                       damping = 0, maxiter = 100,
+                       abstol = 1e-8, reltol = 1e-8,
+                       min_train, k, step = NULL,
+                       window = c("expanding", "sliding"), gap = 0,
+                       loss_fn = NULL,
+                       parallel = FALSE, n_workers = NULL, functions_files = NULL,
+                       verbose = TRUE, ...) {
+  # Select (lambda, rho_adapt) jointly for cal_mef_admm() by leave-k-out future CV -- the
+  # 2-hyperparameter extension of cv_lambda_cal_mef_admm(). Same CV splitting, same default loss,
+  # same tryCatch-per-fit robustness; the differences are: a 2-D grid instead of a 1-D one, an
+  # optional parallel backend, and a long-format (not matrix) errors table, since a 3-way
+  # (fold x lambda x rho_adapt) result doesn't fit a single matrix as naturally as the 1-D case did.
+  #
+  # Targets the cal_mef_admm()/gamma_update()/mef_gauss_newton() version where R*gamma = z is the
+  # constraint throughout (plain R everywhere, adaptive weight only in the z-update's per-
+  # coordinate threshold)
+  #
+  # ... : forwarded to cal_mef_admm() on every job, for any argument not already named above
+  #   (e.g. gamma_update_eigen_lhs, Jk_eigen, verbose [cal_mef_admm's own, distinct from this
+  #   function's verbose], br) -- let this function stay compatible with new cal_mef_admm()
+  #   arguments without needing an update every time one is added.
+  #
+  # Y, R, vec.r, Delta, rho, damping, maxiter, abstol, reltol : passed straight through to
+  #   cal_mef_admm() on every fold/lambda/rho_adapt combination.
+  # weights : should be TRUE (the default) for this function to do anything meaningful --
+  #   with weights = NULL or a fixed vector, every rho_adapt gives an identical
+  #   fit, so cv_cal_mef() warns (but still runs) if weights isn't TRUE.
+  # weight_eps : see cal_mef_admm() -- floor before the negative power in the adaptive weight
+  #   formula; held fixed across the grid (not swept).
+  # min_train, k, step, window, gap : see leave_k_out_future_splits().
+  # loss_fn : function(gamma_hat, Y_eval, Delta, R, vec.r) -> scalar. Defaults to
+  #   loss_l2_cGrOU_pred(), exactly as in cv_lambda_cal_mef_admm().
+  # parallel : if TRUE, runs the (fold, lambda, rho_adapt) grid across a PSOCK cluster via the
+  #   `parallel` package (base R, no extra install, works on Windows too -- not fork-based).
+  # n_workers : cluster size when parallel = TRUE; defaults to parallel::detectCores() - 1.
+  # functions_files : optional character vector of script paths to source() on each worker (e.g.
+  #   c("GrOU_functions_reorganized.R")). If NULL (default), the current global environment is
+  #   exported to the workers instead -- convenient for interactive use, but can be slow to set up
+  #   if your global environment holds large objects; pass functions_files for a leaner cluster
+  #   setup if you already keep your functions in sourced scripts.
+  # verbose : print progress per fold (Phase 1) and per fold when Phase 2 finishes it.
+  #
+  # Returns a list with:
+  #   lambda_grid, rho_adapt_grid, param_grid (every (lambda, rho_adapt) pair),
+  #   errors (long data.frame: fold, lambda, rho_adapt, error),
+  #   summary (data.frame: lambda, rho_adapt, mean_error, se_error, n_valid -- one row per
+  #     combination, aggregated across folds),
+  #   best_lambda, best_rho_adapt (jointly minimizing mean_error over the full grid),
+  #   splits.
+
+  window <- match.arg(window)
+  nT <- ncol(Y)
+  lambda_grid <- sort(unique(lambda_grid))
+  rho_adapt_grid <- sort(unique(rho_adapt_grid))
+  
+  if (is.null(loss_fn)) {
+    loss_fn <- cGrOU_residuals
+  }
+  
+  extra_args <- list(...)   # forwarded to cal_mef_admm() on every job
+  
+  if (isFALSE(fit_adapt))
+    warning("fit_adapt is FALSE -- rho_adapt has no effect on cal_mef_admm() in that case, ",
+            "so every rho_adapt in rho_adapt_grid will give identical results for a given lambda.")
+  
+  splits <- leave_k_out_future_splits(nT, min_train, k, step = step, window = window, gap = gap)
+  if (length(splits) == 0)
+    stop("No folds produced -- min_train + k (+ gap) is too large relative ",
+         "to ncol(Y). Reduce min_train/k/gap or provide more data.")
+  n_folds <- length(splits)
+  
+  # R never changes across folds/lambdas/rho_adapt values -- compute RtR once
+  RtR <- crossprod(R)
+  
+  if(mean(R!=0) < 0.1)
+    R_sparse <- Matrix::Matrix(R, sparse = TRUE)
+  else
+    R_sparse <- NULL
+  
+  # ---- Phase 1 (serial): per fold, build Y_train/Y_eval and precompute the k_tilde (mef_gauss_newton)
+  fold_data <- vector("list", n_folds)
+  
+  for (j in seq_along(splits)) {
+    tr <- splits[[j]]$train_idx
+    te <- splits[[j]]$test_idx
+    Y_train <- Y[, tr, drop = FALSE]
+    Y_test  <- Y[, te, drop = FALSE]
+    Y_eval  <- cbind(Y_train[, ncol(Y_train), drop = FALSE], Y_test)
+    
+    
+    gamma_adapt <- NULL
+    # adaptive, but weights are not given, hence they have to be computed on each fold
+    if (isTRUE(fit_adapt)) {
+      gamma_adapt <- tryCatch(
+        mef_gauss_newton(Y_train, R = R, RtR = RtR, R_sparse = R_sparse, vec.r = vec.r, Delta = Delta, maxiter = 100)$gamma,
+        error = function(e) {
+          warning(sprintf("fold %d: mef_gauss_newton() failed (%s); falling back to fit_adapt = FALSE (no adaptive weighting, all rho_adapt identical) for this fold",
+                          j, conditionMessage(e)))
+          NULL
+        }
+      )
+    }
+    
+    fold_data[[j]] <- list(j = j, Y_train = Y_train, Y_eval = Y_eval, gamma_adapt = gamma_adapt,
+                           tr = tr, te = te)
+    # in fold_data[[j]], gamma_adapt is NULL if:
+    # fit_adapt = NULL
+    # fit_adapt is [ q x 1 ]
+    # fit_adapt is [ d^2 x 1 ]
+    # fit_adapt is TRUE and the computation of mef_gauss_newton fails
+    
+    if (verbose)
+      cat(sprintf("fold %d/%d prepared: train cols [%d:%d] (%d obs), test cols [%d:%d]%s\n",
+                  j, n_folds, min(tr), max(tr), length(tr), min(te), max(te),
+                  if (isTRUE(fit_adapt) && is.null(gamma_adapt)) " -- adaptive weighting unavailable" else ""))
+  }
+  
+  # ---- Phase 2: the flat (fold, lambda, rho_adapt) job grid
+  jobs <- expand.grid(fold_idx = seq_len(n_folds),
+                      rho_adapt = rho_adapt_grid,
+                      lambda = lambda_grid,
+                      KEEP.OUT.ATTRS = FALSE)
+  
+  run_one_job <- function(i) {
+    fd  <- fold_data[[jobs$fold_idx[i]]]
+    lam <- jobs$lambda[i]
+    ra  <- jobs$rho_adapt[i]
+    
+    job_fit_adapt <- fit_adapt
+    if (isTRUE(fit_adapt) && !is.null(fd$gamma_adapt))
+      job_fit_adapt <- fd$gamma_adapt
+    else if (isTRUE(fit_adapt))
+      job_fit_adapt <- NULL   # gamma_adapt failed for this fold -- fall back to no adaptive weighting
+    
+    fit <- tryCatch(
+      do.call(cal_mef_admm, c(list(fd$Y_train, R, RtR, R_sparse, vec.r = vec.r, Delta = Delta, lambda = lam, rho = rho,
+                                   fit_adapt = job_fit_adapt, rho_adapt = ra, weight_eps = weight_eps,
+                                   damping = damping, maxiter = maxiter, abstol = abstol, reltol = reltol),
+                              extra_args)),
+      error = function(e) {
+        warning(sprintf("fold %d, lambda %.4g, rho_adapt %.4g: cal_mef_admm() failed (%s)",
+                        fd$j, lam, ra, conditionMessage(e)))
+        NULL
+      }
+    )
+    if (is.null(fit)) return(NA_real_)
+    loss_fn(fit$gamma, fd$Y_eval, Delta, R, vec.r)
+  }
+  
+  n_jobs <- nrow(jobs)
+  if (verbose) cat(sprintf("\nrunning %d (fold x lambda x rho_adapt) fits%s...\n",
+                           n_jobs, if (parallel) " in parallel" else ""))
+  
+  if (parallel) {
+    if (!requireNamespace("parallel", quietly = TRUE))
+      stop("parallel = TRUE requires the 'parallel' package (part of base R).")
+    if (is.null(n_workers)) n_workers <- max(1, parallel::detectCores() - 1)
+    
+    cl <- parallel::makeCluster(n_workers)
+    on.exit(parallel::stopCluster(cl), add = TRUE)
+    
+    if (!is.null(functions_files)) {
+      parallel::clusterExport(cl, "functions_files", envir = environment())
+      parallel::clusterEvalQ(cl, for (f in functions_files) source(f))
+    } else {
+      parallel::clusterExport(cl, ls(envir = .GlobalEnv), envir = .GlobalEnv)
+    }
+    parallel::clusterEvalQ(cl, { suppressMessages({library(Matrix); library(dplyr)}) })
+    parallel::clusterExport(cl, c("R", "vec.r", "Delta", "rho", "weights", "weight_eps",
+                                  "damping", "maxiter", "abstol", "reltol", "loss_fn",
+                                  "fold_data", "jobs", "extra_args"),
+                            envir = environment())
+    
+    job_errors <- unlist(parallel::parLapply(cl, seq_len(n_jobs), run_one_job))
+  } else {
+    job_errors <- vapply(seq_len(n_jobs), run_one_job, numeric(1))
+  }
+  
+  errors <- data.frame(fold = jobs$fold_idx, lambda = jobs$lambda,
+                       rho_adapt = jobs$rho_adapt, error = job_errors)
+  
+  # ---- Aggregate across folds, one row per (lambda, rho_adapt) ----
+  summary_df <- do.call(rbind, lapply(split(errors, list(errors$lambda, errors$rho_adapt), drop = TRUE),
+                                      function(sub) data.frame(lambda = sub$lambda[1], rho_adapt = sub$rho_adapt[1],
+                                                               mean_error = mean(sub$error, na.rm = TRUE),
+                                                               se_error   = sd(sub$error, na.rm = TRUE) / sqrt(sum(!is.na(sub$error))),
+                                                               n_valid    = sum(!is.na(sub$error)))))
+  rownames(summary_df) <- NULL
+  summary_df <- summary_df[order(summary_df$lambda, summary_df$rho_adapt), ]
+  
+  best_idx <- which.min(summary_df$mean_error)
+  best_lambda    <- summary_df$lambda[best_idx]
+  best_rho_adapt <- summary_df$rho_adapt[best_idx]
+  
+  if (verbose)
+    cat(sprintf("\nbest: lambda = %.4g, rho_adapt = %.4g (mean CV error = %.4g)\n",
+                best_lambda, best_rho_adapt, summary_df$mean_error[best_idx]))
+  
+  list(
+    lambda_grid    = lambda_grid,
+    rho_adapt_grid = rho_adapt_grid,
+    param_grid     = expand.grid(lambda = lambda_grid, rho_adapt = rho_adapt_grid, KEEP.OUT.ATTRS = FALSE),
+    errors         = errors,
+    summary        = summary_df,
+    best_lambda    = best_lambda,
+    best_rho_adapt = best_rho_adapt,
+    splits         = splits
+  )
+}         
+
+
+# ---- 5. GENERIC MC-fit RUNNER ----------------------------------------------
+# fit_fun    : function(i) that fits replicate i and returns the fitted object
+#              (so it can close over y_sampled, R, Delta, etc.)
+# extract_fun: function(fit_obj) -> named list of parameters to store as columns
+#              e.g. list(gamma = fit_obj$gamma)
+# B          : number of MC replicates
+#
+# Returns a list with:
+#   $fits    : list of length B with the raw fit objects
+#   $params  : named list of matrices, one row-block per extracted parameter
+#   $time    : numeric vector of length B, seconds per fit
+#   $time_summary : mean/sd/total elapsed
+# run_mc_fits <- function(fit_fun, extract_fun, B, parallel = FALSE, verbose = TRUE) {
+#   
+#   one_rep <- function(i) {
+#     if (verbose) cat("\n replicate:", i)
+#     
+#     t0 <- Sys.time()
+#     fit_obj <- fit_fun(i)
+#     elapsed <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+#     
+#     list(fit = fit_obj, time = elapsed, params = extract_fun(fit_obj))
+#   }
+#   
+#   results <- if (parallel) {
+#     future_lapply(seq_len(B), one_rep, future.seed = TRUE)
+#   } else {
+#     lapply(seq_len(B), one_rep)
+#   }
+#   
+#   fits  <- lapply(results, `[[`, "fit")
+#   times <- vapply(results, `[[`, "time", FUN.VALUE = numeric(1))
+#   
+#   # stack each named parameter across replicates into a matrix (params x B)
+#   param_names <- names(results[[1]]$params)
+#   params <- setNames(
+#     lapply(param_names, function(nm) {
+#       do.call(cbind, lapply(results, function(r) r$params[[nm]]))
+#     }),
+#     param_names
+#   )
+#   
+#   list(
+#     fits = fits,
+#     params = params,
+#     time = times,
+#     time_summary = c(mean = mean(times), sd = sd(times), total = sum(times))
+#   )
+# }
+
+run_mc_fits <- function(fit_fun, extract_fun, B,
+                        parallel = FALSE,
+                        verbose = TRUE,
+                        checkpoint_file = NULL,
+                        checkpoint_every = 10,
+                        restart = TRUE) {
+  
+  done <- list()
+  
+  if (!is.null(checkpoint_file)) {
+    if (restart && file.exists(checkpoint_file)) {
+      if (verbose)
+        cat(sprintf("\nrestart = TRUE: deleting existing checkpoint (%s) and starting from scratch\n",
+                    checkpoint_file))
+      file.remove(checkpoint_file)
+    } else if (file.exists(checkpoint_file)) {
+      ckpt <- readRDS(checkpoint_file)
+      if (!is.null(ckpt$B) && ckpt$B != B)
+        warning(sprintf("checkpoint was saved for B = %d, but B = %d was requested -- resuming anyway, but double-check this is intentional",
+                        ckpt$B, B))
+      done <- ckpt$results
+      if (verbose)
+        cat(sprintf("\nResuming from checkpoint: %d/%d replicates already done (%s, saved %s)\n",
+                    length(done), B, checkpoint_file, format(ckpt$timestamp)))
+    }
+  }
+  
+  remaining <- setdiff(seq_len(B), as.integer(names(done)))
+  
+  if (length(remaining) == 0) {
+    if (verbose) cat("\nAll replicates already completed per checkpoint file.\n")
+  } else {
+    
+    p <- progressor(along = remaining)
+    
+    one_rep <- function(i) {
+      #if (verbose) cat("\n replicate:", i)
+      t0 <- Sys.time()
+      fit_obj <- fit_fun(i)
+      elapsed <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+      p(sprintf("replicate %d done (%.1fs)", i, elapsed))   # <- reports progress live, from inside the worker
+      list(fit = fit_obj, time = elapsed, params = extract_fun(fit_obj))
+    }
+    
+    batches <- split(remaining, ceiling(seq_along(remaining) / checkpoint_every))
+    
+    for (batch in batches) {
+      batch_results <- if (parallel) {
+        future_lapply(batch, one_rep, future.seed = TRUE)
+      } else {
+        lapply(batch, one_rep)
+      }
+      names(batch_results) <- as.character(batch)
+      done[names(batch_results)] <- batch_results
+      
+      if (!is.null(checkpoint_file)) {
+        saveRDS(list(results = done, B = B, timestamp = Sys.time()), checkpoint_file)
+        #if (verbose)
+        #  cat(sprintf("\n[checkpoint] saved %d/%d replicates -> %s\n",
+        #              length(done), B, checkpoint_file))
+      }
+    }
+  }
+  
+  # put results back in order 1..B
+  results <- done[as.character(seq_len(B))]
+  
+  fits  <- lapply(results, `[[`, "fit")
+  times <- vapply(results, `[[`, "time", FUN.VALUE = numeric(1))
+  
+  param_names <- names(results[[1]]$params)
+  params <- setNames(
+    lapply(param_names, function(nm) {
+      do.call(cbind, lapply(results, function(r) r$params[[nm]]))
+    }),
+    param_names
+  )
+  
+  list(
+    fits = fits,
+    params = params,
+    time = times,
+    time_summary = c(mean = mean(times), sd = sd(times), total = sum(times))
+  )
+}
+
+
+# ---- 6. PREDICTION, RESIDUALS, VARIANCE OF THETAHAT / GAMMAHAT ---------------
+
+#    GrOU_pred/GrOU_P/GrOU_C/GrOU_sigma_mm are for the unconstrained (theta) model;
+#    cGrOU_pred is the equivalent for the constrained/constrained+adaptive (gamma)
+#    model. GrOU_residuals/GrOU_sigma are shared by both, since they only operate on
+#    (datas, pred) regardless of which model produced pred.
+
+
+GrOU_P = function(datas, Abar, theta, Delta){
+  
+  #   *datas*       : [ n x nT ] matrix    observed time series
+  #   *theta*       : [ 2 x 1 ]  vector    theta = c(theta_1, theta_2)
+  #   *Delta*       : scalar               time step size = 1 / sampling freq
+  #   *Abar*        : [ n x n ]  matrix    row normalized adjacency matrix
+  #
+  # OUTPUT
+  #   [ 2 x 2 ] matrix: conditional variance of the estimating function / sqrt(nT) normalization
+  #   (see cited reference), used together with GrOU_C() for the asymptotic variance of thetahat.
+  
+  n = dim(datas)[1]
+  nT = dim(datas)[2]
+  
+  # build phi
+  Q = theta[2] * diag(1, n) + theta[1] * Abar
+  phi <- expm(- Delta * Q) %>% as.matrix()
+  
+  p11 <- p12 <- p21 <- p22 <- rep(NA, nT)
+  for (i in 2:nT){
+    phiX <- phi %*% datas[,i-1]
+    p11[i] <- t(Abar %*% phiX) %*% Abar %*% phiX
+    p12[i] <- t(phiX) %*% t(Abar) %*% phiX
+    p21[i] <- t(p12[i])
+    p22[i] <- t(phiX) %*% phiX
+  }
+  
+  return(matrix(c(sum(p11[-1]), sum(p21[-1]), sum(p12[-1]), sum(p22[-1])), ncol = 2))
+}
+
+GrOU_C = function(Abar, theta, Delta){
+  
+  #   *theta*       : [ 2 x 1 ]  vector    theta = c(theta_1, theta_2)
+  #   *Delta*       : scalar               time step size = 1 / sampling freq
+  #   *Abar*        : [ n x n ]  matrix    row normalized adjacency matrix
+  #
+  # OUTPUT
+  #   [ 2 x 2 ] matrix: unconditional (asymptotic) variance matrix for thetahat.
+  
+  n = dim(Abar)[1]
+
+  # build phi
+  Q = theta[2] * diag(1, n) + theta[1] * Abar
+  phi <- expm(- Delta * Q) %>% as.matrix()
+  
+  Ae = phi %*% Abar
+  G0 = (diag(n) - phi %*% phi) %>% solve()
+  
+  C11 <- t(Ae) %*% Ae %*% G0 %>% tr()
+  C12 <- t(Ae) %*% phi %*% G0 %>% tr()                   # C is symmetric
+  C22 <- t(phi) %*% phi %*% G0 %>% tr()
+  
+  return(matrix(c(C11, C12, C12, C22), ncol = 2))
+}
+
+GrOU_pred <- function(datas, thetahat, Delta, Abar){
+  
+  #   *datas*       : [ n x nT ] matrix    observed time series
+  #   *thetahat*    : [ 2 x 1 ]  vector    estimated coefficients
+  #   *Delta*       : scalar               time step size = 1 / sampling freq
+  #   *Abar*        : [ n x n ]  matrix    row normalized adjacency matrix
+  #
+  # OUTPUT
+  #   [ n x nT ] matrix of one-step-ahead predictions. pred[,1] is just seeded with datas[,1] (there's
+  #   no previous value to predict it from) -- it is NOT a genuine forecast, so drop column 1 before
+  #   computing any error metric on the result (GrOU_residuals() already forces that column to 0 for
+  #   exactly this reason; see also grou_oos_forecast_error()/grou_sigma2_bic() below, which handle
+  #   this automatically).
+  
+  n = dim(datas)[1]
+  nT = dim(datas)[2]
+  
+  # build phi
+  Q = thetahat[2] * diag(1, n) + thetahat[1] * Abar
+  phi <- expm(- Delta * Q) %>% as.matrix()
+  
+  pred <- matrix(NA, nrow = n, ncol = nT)
+  pred[,1] = datas[,1]   # seed only, not a real prediction -- see note above
+  for(t in 2:nT)
+    pred[,t] <- phi %*% datas[,(t-1)]
+  
+  return(pred)
+  
+}
+
+cGrOU_pred <- function(datas, gamma, Delta, R, vec.r = NULL){
+
+  #   *datas*   : [ d x nT ]   matrix    time series to predict one step ahead (see note below on
+  #                                      what to pass for out-of-sample forecasting)
+  #   *gamma*   : [ q x 1 ]    vector    estimated free parameters (constrained or constrained+adaptive
+  #                                      fit, e.g. cal_mef_admm(...)$gamma)
+  #   *Delta*   : scalar                 time step size = 1 / sampling freq
+  #   *R*       : [ d^2 x q ]  matrix    matrix of parameter constraints
+  #   *vec.r*   : NULL or [ d^2 x 1 ]     vector of parameter shift; if NULL, set to zero
+  #
+  # OUTPUT
+  #   [ d x nT ] matrix of one-step-ahead predictions, phi = expm(-Delta * Q), Q built from
+  #   (gamma, R, vec.r) the same way constrained_mef()/compute_jac_mat() build it. pred[,1] is just
+  #   seeded with datas[,1] (not a real forecast) -- see the same note on GrOU_pred() above.
+  #
+  #   This is the constrained-model analog of GrOU_pred() (which only handles the 2-parameter
+  #   theta = c(theta1, theta2) model); use whichever matches how you fit gamma vs. theta.
+
+  d  <- nrow(datas)
+  nT <- ncol(datas)
+
+  if(is.null(vec.r)) vec.r <- rep(0, d^2)
+  kappa <- R %*% gamma + vec.r
+  Q <- matrix(kappa, nrow = d)
+  phi <- expm(- Delta * Q) %>% as.matrix()
+
+  pred <- matrix(NA, nrow = d, ncol = nT)
+  pred[,1] <- datas[,1]   # seed only, not a real prediction
+  for(t in 2:nT)
+    pred[,t] <- phi %*% datas[,(t-1)]
+
+  return(pred)
+}
+
+GrOU_residuals <- function(datas, pred) {
+  
+  #   *datas*       : [ n x nT ] matrix    observed time series
+  #   *pred*        : [ n x nT ] matrix    predicted values - first col == observed ts
+  #
+  # OUTPUT
+  #   [ n x nT ] matrix of residuals; e[,1] is *forced* to 0 by construction (there is no
+  #   genuine prediction for the first time point), not an actual zero residual -- drop that
+  #   column before averaging/summing for any error metric (MAD, RMSE, sigma2hat, ...).
+  
+  n = dim(datas)[1]
+  nT = dim(datas)[2]
+  
+  e = matrix(NA, nrow = n, ncol = nT)
+  e[,1] = 0
+  for(t in 2:nT)
+    e[,t] = datas[,t] - pred[,t]
+  return(e)
+}
+
+
+cGrOU_residuals <- function(gamma, datas, Delta, R, vec.r = NULL, l2norm = TRUE) {
+  
+  #   *datas*   : [ d x nT ]   matrix    observed time series (same block passed to cGrOU_pred())
+  #   *gamma*   : [ q x 1 ]    vector    estimated free parameters
+  #   *Delta*   : scalar                 time step size = 1 / sampling freq
+  #   *R*       : [ d^2 x q ]  matrix    matrix of parameter constraints
+  #   *vec.r*   : NULL or [ d^2 x 1 ]     vector of parameter shift; if NULL, set to zero
+  #   *l2norm*  : logical                if TRUE, return the scalar L2 norm of the residuals
+  #                                      instead of the residual matrix itself (default FALSE)
+  #
+  # OUTPUT
+  #   If l2norm = FALSE (default): [ d x (nT-1) ] matrix of one-step-ahead residuals,
+  #   datas[,-1] - cGrOU_pred(...)[,-1] -- column 1 is DROPPED, not zeroed (unlike
+  #   GrOU_residuals(), which keeps datas' full width and forces column 1 to exactly 0 instead --
+  #   both are fine, just make sure you know which convention whatever you're calling expects).
+  #   If l2norm = TRUE: scalar, sqrt(sum(residuals^2)) -- this is what loss_l2_cGrOU_pred() below
+  #   uses as the default out-of-sample CV loss.
+  
+  pred  <- cGrOU_pred(datas, gamma, Delta, R, vec.r)
+  resid <- datas[, -1, drop = FALSE] - pred[, -1, drop = FALSE]
+  
+  if(l2norm)
+    out = sqrt(sum(resid^2))
+  else
+    out = resid
+  
+  return(out)
+}
+
+GrOU_sigma <- function(residuals, one.node = TRUE, r = 0) {
+  
+  #   *residuals*   : [ n x nT ] matrix    matrix of residuals - first col == 0
+  #   *one.node*    : logical              TRUE: the estimation is done considering the residuals of one node, i.e. res_i ^2 / nT
+  #                                        FALSE : the estimation is done by tr(res t(res)) / (n*nT)
+  #   *r*           : scalar               adjustment for degrees of freedom
+  #
+  # NOTE: if `residuals` is the direct output of GrOU_residuals() (i.e. still has its forced-zero
+  # first column), that column still counts toward `nT` here, understating sigma2hat slightly.
+  # Either pass `r = 1`, or drop that column before calling this (which is what
+  # grou_sigma2_bic() below does).
+  #
+  # OUTPUT
+  #   scalar sigma2hat.
+  
+  n = dim(residuals)[1]
+  nT = dim(residuals)[2]
+  
+  # e = matrix(NA, nrow = n, ncol = nT)
+  # e[,1] = 0
+  # for(t in 2:nT)
+  #   e[,t] = datas[,t] - pred[,t]
+  
+  e = residuals
+  
+  if(one.node)
+    return(sum(e[1,]^2)/(nT - r))
+  else
+    return( tr(e %*% t(e)) / (nT - r) / n)
+
+
+}
+
+GrOU_sigma_mm = function(datas, Abar, theta, Delta){
+  
+  # Estimation of sigma2hat by the method of moments.
+  
+  #   *datas*       : [ n x nT ] matrix    observed time series
+  #   *Abar*        : [ n x n ]  matrix    row normalized adjacency matrix
+  #   *theta*       : [ 2 x 1 ]  vector    theta = c(theta_1, theta_2)
+  #   *Delta*       : scalar               time step size = 1 / sampling freq
+  #
+  # OUTPUT
+  #   [ n x n ] matrix sigma2hat (method-of-moments estimate; not necessarily symmetric/PSD).
+  
+  
+  n = nrow(datas)
+  nT = ncol(datas)
+  
+  # build phi
+  Q = theta[2] * diag(1, n) + theta[1] * Abar   # FIXED: was thetahat[..], but the argument is named theta
+  phi <- expm(- Delta * Q) %>% as.matrix()
+  
+  M2 = datas %*% t(datas) / (nT - 1)
+  
+  sigma2hat = (diag(1, n) - phi) %*% M2
+  
+  return(sigma2hat)
+}
+
+
+# ---- 6. OUT-OF-SAMPLE EVALUATION METRICS ---------------------------------
+
+#    MAD, RMSE, BIC, parameter RMSE
+#    MAD/RMSE are computed OUT-OF-SAMPLE (forecast accuracy on a held-out future
+#    block); BIC is computed IN-SAMPLE (fit-vs-complexity on the training block --
+#    that's what BIC means; recomputing it on held-out data wouldn't be a BIC
+#    anymore, just a penalized RSS on new data). Parameter RMSE only makes sense in
+#    simulations, where the true theta/gamma is known.
+
+
+effective_dof <- function(fit, tol = 1e-8){
+
+  #   *fit*   : list      output of cal_mef_admm() (needs a $z element)
+  #   *tol*   : scalar    threshold below which a z-component counts as zero
+  #
+  # OUTPUT
+  #   scalar: sum(abs(fit$z) > tol), the number of *active* (nonzero) constrained parameters.
+  #
+  #   Use this instead of the raw q = ncol(R) as the parameter count in BIC whenever lambda > 0:
+  #   with a fixed q, BIC's penalty term wouldn't respond to lambda at all, largely defeating the
+  #   point of using BIC to select lambda for a lasso-type fit. mef_gauss_newton()'s output has no
+  #   `z` (it's the unconstrained/unpenalized solve, where q *is* the right count) -- use ncol(R)
+  #   there instead.
+
+  sum(abs(fit$z) > tol)
+}
+
+
+grou_oos_forecast_error <- function(Y_train, Y_test, pred_fn){
+
+  #   *Y_train*  : [ d x nT_train ] matrix   training block; only its LAST column is used, as the
+  #                                          seed the model conditions its first held-out forecast on
+  #   *Y_test*   : [ d x k ]        matrix   held-out future block being forecast
+  #   *pred_fn*  : function(datas) -> pred   one-step-ahead predictor with fitted parameters already
+  #                                          baked in, e.g.
+  #                                          function(datas) GrOU_pred(datas, thetahat, Delta, Abar)
+  #                                          function(datas) cGrOU_pred(datas, gammahat, Delta, R, vec.r)
+  #
+  # OUTPUT
+  #   list(mad = ..., rmse = ...): out-of-sample forecast MAD/RMSE, pooled across all d nodes and all
+  #   k held-out time points. Each of the k forecasts is one-step-ahead from the true previous value
+  #   (i.e. this evaluates the transition model's one-step accuracy over the test window, not a
+  #   k-step-ahead compounding forecast).
+
+  Y_context <- cbind(Y_train[, ncol(Y_train), drop = FALSE], Y_test)
+  pred      <- pred_fn(Y_context)
+  e         <- GrOU_residuals(Y_context, pred)[, -1, drop = FALSE]   # drop the forced-zero seed column
+
+  list(mad = mean(abs(e)), rmse = sqrt(mean(e^2)))
+}
+
+
+grou_sigma2_bic <- function(Y_train, pred_fn, k_params, sigma_method = c("one.node", "trace")){
+
+  #   *Y_train*      : [ d x nT_train ] matrix   training block the model was fit on
+  #   *pred_fn*      : function(datas) -> pred   same one-step-ahead predictor as above, with the
+  #                                              training fit's parameters baked in
+  #   *k_params*     : scalar                     number of free parameters to charge in the BIC
+  #                                              penalty (e.g. effective_dof(fit) for a lasso-type
+  #                                              fit with lambda > 0, or ncol(R)/2 for an unpenalized
+  #                                              constrained/unconstrained fit)
+  #   *sigma_method* : "one.node" or "trace"       passed to GrOU_sigma() for sigma2hat
+  #
+  # OUTPUT
+  #   list(sigma2hat = ..., N = ..., bic = ...). This is an IN-SAMPLE criterion (computed on the same
+  #   Y_train the model was fit on, as BIC is meant to be -- unlike MAD/RMSE above, which are
+  #   deliberately out-of-sample). BIC = N*log(sigma2hat) + k_params*log(N), dropping the additive
+  #   Gaussian constants that don't depend on the model (fine for comparing fits on the same Y_train,
+  #   e.g. across a lambda grid or across model families).
+
+  sigma_method <- match.arg(sigma_method)
+  d    <- nrow(Y_train)
+  pred <- pred_fn(Y_train)
+  e    <- GrOU_residuals(Y_train, pred)[, -1, drop = FALSE]   # drop the forced-zero seed column
+
+  sigma2hat <- GrOU_sigma(e, one.node = (sigma_method == "one.node"))
+  N <- if (sigma_method == "one.node") ncol(e) else d * ncol(e)
+
+  bic <- N * log(sigma2hat) + k_params * log(N)
+  list(sigma2hat = sigma2hat, N = N, bic = bic)
+}
+
+
+param_rmse <- function(param_hat, param_true){
+
+  #   *param_hat*   : numeric vector   estimated parameters (thetahat or gammahat)
+  #   *param_true*  : numeric vector   true parameters used to simulate the data -- simulation
+  #                                    studies only, there's no ground truth to compare to otherwise
+  #
+  # OUTPUT
+  #   scalar: sqrt(mean((param_hat - param_true)^2))
+
+  stopifnot(length(param_hat) == length(param_true))
+  sqrt(mean((param_hat - param_true)^2))
+}
+
+
+evaluate_grou_fit <- function(Y_train, Y_test, pred_fn, k_params,
+                               sigma_method = c("one.node", "trace"),
+                               param_hat = NULL, param_true = NULL){
+
+  #   *Y_train*, *Y_test*, *pred_fn*, *k_params*, *sigma_method* : see grou_oos_forecast_error() /
+  #     grou_sigma2_bic() above -- this just calls both and packages the result.
+  #   *param_hat*    : NULL or numeric vector   estimated parameters; only used for param_rmse
+  #   *param_true*   : NULL or numeric vector   true parameters (simulations only); only used for
+  #                                             param_rmse
+  #
+  # OUTPUT
+  #   one-row data.frame: mad, rmse (out-of-sample, on Y_test), bic, sigma2hat (in-sample, on
+  #   Y_train), and param_rmse (NA unless both param_hat and param_true are supplied).
+
+  sigma_method <- match.arg(sigma_method)
+
+  oos  <- grou_oos_forecast_error(Y_train, Y_test, pred_fn)
+  in_s <- grou_sigma2_bic(Y_train, pred_fn, k_params, sigma_method)
+
+  p_rmse <- if(!is.null(param_hat) && !is.null(param_true))
+    param_rmse(param_hat, param_true)
+  else NA_real_
+
+  data.frame(mad = oos$mad, rmse = oos$rmse, bic = in_s$bic,
+             sigma2hat = in_s$sigma2hat, param_rmse = p_rmse)
+}
+
+
