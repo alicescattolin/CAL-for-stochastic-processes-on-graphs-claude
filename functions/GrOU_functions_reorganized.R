@@ -891,12 +891,18 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
     
     # Updating rule for rho_admm
     # (Zhu, 2017, An Augmented ADMM Algorithm...)
-    if(r_norm[k]/eps_pri > 10*s_norm[k]/eps_dual)
+    # FIXED: u is the SCALED dual variable, u = y/rho, with y the Lagrange multiplier.
+    # When rho changes, y must stay the same, so u is rescaled by rho_old/rho_new
+    # (Boyd et al., 2011, Distributed Optimization and Statistical Learning via the ADMM,
+    #  Section 3.4.1). Without this, every change of rho doubled/halved the multiplier
+    # and the iterations did not converge.
+    if(r_norm[k]/eps_pri > 10*s_norm[k]/eps_dual){
       rho <- 2*rho
-    else if(s_norm[k]/eps_dual> 10*r_norm[k]/eps_pri)
+      u   <- u/2
+    } else if(s_norm[k]/eps_dual> 10*r_norm[k]/eps_pri){
       rho <- rho/2
-    else
-      rho <- rho
+      u   <- 2*u
+    }
     
   }
   

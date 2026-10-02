@@ -7,6 +7,40 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-02
 
+### 4. `cal_mef_admm`: rescale the scaled dual `u` when `rho` changes
+
+File: `functions/GrOU_functions_reorganized.R`
+
+**Why.** The code uses the scaled form of ADMM, where `u = y / rho` and `y` is the Lagrange multiplier of the constraint `R gamma = z`. The rule that doubles or halves `rho` left `u` unchanged, so the implied multiplier `y = rho * u` was doubled or halved at every change. To keep `y` the same, `u` must be multiplied by `rho_old / rho_new`.
+
+**Change.**
+
+```r
+if (r_norm[k]/eps_pri > 10*s_norm[k]/eps_dual) {
+  rho <- 2*rho
+  u   <- u/2
+} else if (s_norm[k]/eps_dual > 10*r_norm[k]/eps_pri) {
+  rho <- rho/2
+  u   <- 2*u
+}
+```
+
+**Reference.** Boyd, Parikh, Chu, Peleato, Eckstein (2011), *Distributed Optimization and Statistical Learning via the Alternating Direction Method of Multipliers*, Foundations and Trends in Machine Learning 3(1), 1-122, Section 3.4.1.
+
+**Effect, checked on 48 fits** (5 nodes; 4 replicates x 1000/2000 obs x lambda 0.1/1/10 x weights MEF/none; `maxiter = 3000`, tolerances `1e-6`):
+
+| | before | after |
+|---|---|---|
+| fits converged before `maxiter` | 15 / 48 | 48 / 48 |
+| iterations (converged fits) | | median 167, range 87 to 341 |
+| final primal residual `‖R gamma - z‖` | median 0.08 | at most 7e-6 |
+
+- The estimates change: before, `z` was returned from a non-converged run and had more zeros (e.g. 14 instead of 3 of 25 entries in one fit).
+- Also converges with 20 nodes (2 replicates, 1000 obs, lambda 0.1 and 1: 170 and 296 iterations on average).
+- **Any CAL result computed before this commit should be recomputed.**
+
+**Not done.** No option to keep `rho` fixed was added: with the rescaling all test fits converged, so there was no evidence that it is needed.
+
 ### 3. GrOU Monte Carlo scripts: three fit methods selectable from the main script
 
 Files: `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_sim.R`, `cGrOU_fit.R`, `cGrOU_plot.R`
@@ -64,7 +98,7 @@ Other settings moved to main: `maxiter.mef`, `maxiter.cal`, `rho_admm`, `abstol.
 
 **Noticed, not changed**
 
-- [ ] `cal_mef_admm`: `rho` is doubled/halved during the iterations but the scaled dual `u` is not rescaled. On the test data the ADMM then never converges (primal residual stays around 0.1 to 0.7 after 3000 iterations) and returns a different, sparser `z` than the converged solution. With `u` rescaled, or with `rho` fixed, it converges in about 100 to 300 iterations. Reference: Boyd et al. (2011), *Distributed Optimization and Statistical Learning via the ADMM*, Found. Trends Mach. Learn. 3(1), Section 3.4.1. **Decision pending.**
+- [x] `cal_mef_admm`: `rho` is doubled/halved during the iterations but the scaled dual `u` is not rescaled, and the ADMM does not converge. **Fixed in entry 4.**
 - [ ] `mat_to_par` (`GVAR_functions.R`): when the matrix is not exactly "star", `theta1` is computed from the first row only (`rowSums(mat)[1] - theta2`).
 - [ ] `cv_cal_mef`: if the first-stage fit fails in a fold, the comment says "fall back to no adaptive weighting", but `fit_adapt = NULL` is passed and the fold ends up as `NA`.
 - [ ] `cv_lambda_cal_mef_admm` and `d_loss_mef_constrained` call other functions with outdated arguments (`weights =`, `vec.r` passed in the place of `R_sparse`). Not used by the scripts.
