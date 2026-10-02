@@ -7,6 +7,24 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-02
 
+### 5. `cal_mef_admm` returns `rho_admm_history`
+
+File: `functions/GrOU_functions_reorganized.R`
+
+- New element in the returned list: `rho_admm_history`, the ADMM penalty `rho` used at each iteration (length `niter`; the first value is the input `rho`). Estimates are unchanged.
+- Purpose: check that `rho` stops changing after a few iterations, which is the condition under which the fixed-`rho` convergence theory applies.
+- `cGrOU_fit.R` keeps it in the saved fits, also with `save_full_fits = FALSE`.
+
+How to check one fit:
+
+```r
+h <- fit$rho_admm_history
+rle(h)                              # values of rho and how many iterations each was used
+max(which(diff(h) != 0)) + 1        # last iteration that started with a new rho
+```
+
+On the 48 test fits of entry 4: 2 to 8 changes per fit; the last change is at iteration 19 in the median (range 8 to 127), i.e. at 12% of the run in the median and 86% at most.
+
 ### 4. `cal_mef_admm`: rescale the scaled dual `u` when `rho` changes
 
 File: `functions/GrOU_functions_reorganized.R`

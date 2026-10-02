@@ -745,6 +745,11 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
   #  * gamma * [ q x 1 ]
   #  * z *     [ n.nodes^2 x 1 ]
   #  * u *     [ n.nodes^2 x 1 ]
+  #  * rho_admm_history * [ niter x 1 ]  ADMM penalty rho used at each iteration
+  #                       (rho_admm_history[1] is the input `rho`). Use it to check that rho
+  #                       stops changing after a few iterations, e.g.
+  #                       max(which(diff(fit$rho_admm_history) != 0)) + 1  = last iteration
+  #                       that started with a new rho (-Inf if rho never changed)
   
   R <- as.matrix(R)
   
@@ -813,6 +818,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
     Jk_eig_val <- NULL
   
   r_norm <- s_norm <- numeric()
+  rho_admm_history <- numeric()
   
 
   
@@ -825,6 +831,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
     gamma.hist[,k] <- gamma_k
     z_k <- z
     u_k <- u
+    rho_admm_history[k] <- rho   # rho used in this iteration
     
     # gamma-update
     J_k <- compute_jac_mat(gamma_k, Y, Delta, R, R_sparse = R_sparse)
@@ -909,7 +916,8 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
   return(list(gamma=gamma, z=z, u=u, niter=k,
               gamma.hist = gamma.hist, lhs_eig_val = lhs_eig_val,
               J = J_k, Jk_eig_val = Jk_eig_val, resids = resids,
-              r_norm = r_norm, s_norm = s_norm))
+              r_norm = r_norm, s_norm = s_norm,
+              rho_admm_history = rho_admm_history))
 }
 
 
