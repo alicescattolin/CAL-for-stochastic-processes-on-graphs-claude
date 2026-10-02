@@ -118,10 +118,9 @@ fit_adapt_arg <- switch(adapt_weights,
 
 ## cross-validation folds
 if (fit_method == "cal_cv") {
-  cv_defaults <- if (n.obs.stima == 1000)  c(500, 100)   else
-                 if (n.obs.stima == 5000)  c(1000, 1000) else   # alternative: c(3000, 1000)
-                 if (n.obs.stima == 10000) c(5000, 1000) else
-                   c(floor(n.obs.stima / 2), floor(n.obs.stima / 10))
+  # same proportions for every sample size, so that the results are comparable across
+  # n.obs.stima: first training block = half of the sample, test block = one tenth (5 folds)
+  cv_defaults <- c(floor(n.obs.stima / 2), floor(n.obs.stima / 10))
   min_train <- if (is.null(cv_min_train)) cv_defaults[1] else cv_min_train
   k_step    <- if (is.null(cv_k))         cv_defaults[2] else cv_k
 }

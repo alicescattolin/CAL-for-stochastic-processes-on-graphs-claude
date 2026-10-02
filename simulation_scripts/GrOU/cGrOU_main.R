@@ -24,7 +24,7 @@ scripts_path <- here::here("simulation_scripts", "GrOU")
 # set to FALSE to skip a step (e.g. to refit with another method on the same
 # simulated data, or to redo the plots only)
 
-run_sim  <- TRUE
+run_sim  <- FALSE   # the sampled paths for d = 20, Tsec = 1000, D1000 are already in results/
 run_fit  <- TRUE
 run_plot <- TRUE
 
@@ -139,8 +139,8 @@ rho_adapt_grid <- c(0.5, 1, 2)
 
 Bstima <- 10                      # number of replicates to fit (<= B)
 
-n.obs.stima.grid <- c(5000, 10000)  # number of observations used in the fit;
-                                    # the fit (and plots) are repeated for each value
+n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the fit;
+                                          # the fit (and plots) are repeated for each value
 
 
 ## algorithm -----------------------------------------------------------------
@@ -158,11 +158,9 @@ reltol.cal  <- 1e-6
 cv_min_train <- NULL              # width of the first training block
 cv_k         <- NULL              # size of each test block
 cv_window    <- "expanding"       # or "sliding"
-# NULL = defaults chosen from n.obs.stima in cGrOU_fit.R:
-#   n.obs.stima  1000 -> min_train  500, k  100
-#   n.obs.stima  5000 -> min_train 1000, k 1000
-#   n.obs.stima 10000 -> min_train 5000, k 1000
-#   otherwise         -> min_train n/2,  k n/10
+# NULL = same proportions for every n.obs.stima (5 folds), set in cGrOU_fit.R:
+#   min_train = n.obs.stima / 2,  k = n.obs.stima / 10
+#   e.g. 1000 -> 500, 100;  5000 -> 2500, 500;  10000 -> 5000, 1000
 
 
 ## computation ---------------------------------------------------------------

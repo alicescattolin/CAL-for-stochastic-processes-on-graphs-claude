@@ -7,6 +7,15 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-02
 
+### 6. CV folds with the same proportions for every sample size; settings for the first full run
+
+Files: `simulation_scripts/GrOU/cGrOU_fit.R`, `cGrOU_main.R`
+
+- **CV folds**: the defaults no longer depend on a table of sample sizes. For every `n.obs.stima`: `min_train = n/2`, `k = n/10`, i.e. 5 folds (1000 → 500/100, 5000 → 2500/500, 10000 → 5000/1000). Only `n = 5000` changes (was 1000/1000, 4 folds). `cv_min_train` and `cv_k` in main still override the defaults.
+- **Main**: `n.obs.stima.grid <- c(1000, 5000, 10000)` and `run_sim <- FALSE`, because the sampled paths for 20 nodes, `Tsec = 1000`, `D1000` are already in `results/`.
+
+**Planned run 1** (not run yet: started in Claude's workspace on 2026-10-02 17:29 and stopped after about 2 minutes at Alice's request, no results produced): 20 nodes, `Tsec = 1000`, sampling 1/1000 (`Delta = 0.1`), 10 replicates, `fit_method = "cal_cv"`, `adapt_weights = "mef"`, `lambda_grid = 10^seq(-1, 1, length.out = 5)`, `rho_adapt_grid = c(0.5, 1, 2)`, `rho_admm = 1`, `maxiter.cal = 1000`, tolerances `1e-6`, `n.obs.stima` = 1000, 5000, 10000. These are the settings now in `cGrOU_main.R`.
+
 ### 5. `cal_mef_admm` returns `rho_admm_history`
 
 File: `functions/GrOU_functions_reorganized.R`
