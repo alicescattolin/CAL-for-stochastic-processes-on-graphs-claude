@@ -7,6 +7,26 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-02
 
+### 7. Ready for non-interactive runs on a cluster
+
+Files: `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_fit.R`, `functions/GrOU_functions_reorganized.R`, `functions/CAL_LS_functions.R`, `functions/GVAR_functions.R`, new `hpc/run_cGrOU.sh`, `hpc/install_packages.R`, `logs/`
+
+- **Workers from the scheduler**: `n_workers` is the number of CPUs of the Slurm job (`SLURM_CPUS_PER_TASK`), 10 outside Slurm. Never more workers than replicates.
+- **Checkpoint per replicate** (`run_mc_fits`): each replicate is saved by its worker as soon as it finishes, in `<fit_tag>_checkpoint_parts/rep_<i>.rds`. A killed job loses only the replicates being fitted.
+  - Replicates are no longer split into batches of `checkpoint_every`, which limited the parallelism to the batch size. That argument is now ignored and was removed from main.
+  - `restart_fit` now defaults to `FALSE`: an interrupted run is continued. The checkpoint is deleted when the run completes, so a checkpoint on disk always means an interrupted run.
+  - The settings of the run are stored with the checkpoint; resuming with different settings stops with an error.
+- **Progress in the log**: one line per finished replicate when not interactive (`[time] replicate 3 done (512.4s) (3/10)`); a progress bar in RStudio.
+  - This also repairs the progress bar in RStudio: since entry 3 it was silently disabled, because `handlers(global = TRUE)` was wrapped in `try()`, where it always fails.
+- **Command line**: settings of the sections WHAT TO RUN and FIT can be overridden as `name=value`, e.g. `Rscript simulation_scripts/GrOU/cGrOU_main.R n.obs.stima.grid=5000 fit_method=cal_grid`. Unknown names stop the script immediately.
+- **Optional packages**: `ADMM`, `CVXR`, `tsDyn`, `fastmatrix`, `float` are attached only if installed. The GrOU scripts do not use them. On your PC nothing changes.
+- **`setting_info.RData`** is written under a temporary name and then renamed, so several jobs can start at the same time.
+- **Job script** `hpc/run_cGrOU.sh` (Slurm, one node, BLAS threads set to 1) and `hpc/install_packages.R`. `.gitattributes` keeps `*.sh` with LF line endings. Instructions in `README.md`.
+
+**Tested** with `Rscript` on Linux, R 4.3.3, without the five optional packages: progress lines, command-line overrides, a run killed midway and resubmitted (result identical to the uninterrupted run), resume with changed settings (stops with an error), `restart_fit=TRUE`.
+
+**Not tested**: the job script on a real Slurm cluster. The `module load` line is the example from the UNIGE HPC documentation and may need a newer R version.
+
 ### 6. CV folds with the same proportions for every sample size; settings for the first full run
 
 Files: `simulation_scripts/GrOU/cGrOU_fit.R`, `cGrOU_main.R`

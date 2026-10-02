@@ -5,3 +5,5 @@
 *.png binary
 *.rds binary
 *.RData binary
+# shell scripts must keep LF line endings (they run on Linux clusters)
+*.sh text eol=lf

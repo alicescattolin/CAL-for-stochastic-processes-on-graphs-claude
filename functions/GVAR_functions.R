@@ -1,9 +1,11 @@
 library(Matrix)       # for sparse matrices
-library(fastmatrix)   # for kronecker prod
+# optional: fastmatrix and float are only needed by the VAR fitting functions, not by the GrOU
+# scripts. Attached if installed, skipped otherwise (e.g. on a cluster).
+if (requireNamespace("fastmatrix", quietly = TRUE)) library(fastmatrix)   # for kronecker prod
 library(psych)
 library(matrixcalc)
 library(abind)
-library(float)         # to reduce matrix memory
+if (requireNamespace("float", quietly = TRUE)) library(float)             # to reduce matrix memory
 library(tibble)
 library(reshape2)
 library(dplyr)

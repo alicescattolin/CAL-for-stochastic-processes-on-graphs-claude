@@ -10,6 +10,15 @@
 #
 # The three scripts read their settings from the global environment. Each one has
 # defaults, so it can also be run on its own once setting_info.RData exists.
+#
+# Batch use (e.g. on a cluster, see hpc/run_cGrOU.sh). The settings of the sections
+# WHAT TO RUN and FIT can be overridden on the command line as name=value:
+#
+#   Rscript simulation_scripts/GrOU/cGrOU_main.R n.obs.stima.grid=5000 fit_method=cal_grid
+#
+# A value is read as R code (5000, "c(1000,5000)", TRUE); a plain word is taken as text.
+# The model and simulation settings (Tsec, d, B, ...) cannot be overridden this way: they
+# define which data set is used.
 
 library(here)
 library(magrittr)
@@ -20,6 +29,39 @@ source(here::here("functions/GrOU_functions_reorganized.R"))
 scripts_path <- here::here("simulation_scripts", "GrOU")
 
 
+# COMMAND LINE ---------------------------------------------------------------
+# (nothing to set here; empty when the script is sourced from RStudio)
+
+cli <- list()
+for (a in commandArgs(trailingOnly = TRUE)) {
+  if (!grepl("^[A-Za-z][A-Za-z0-9._]*=", a))
+    stop("Command line argument not of the form name=value: ", a)
+  val <- sub("^[^=]*=", "", a)
+  parsed <- tryCatch(eval(parse(text = val), envir = baseenv()), error = function(e) val)
+  cli[[sub("=.*$", "", a)]] <- if (is.atomic(parsed)) parsed else val
+}
+
+cli_run_settings <- c("run_sim", "run_fit", "run_plot")
+cli_fit_settings <- c("fit_method", "adapt_weights", "lambda_grid", "rho_adapt_grid",
+                      "Bstima", "n.obs.stima.grid",
+                      "maxiter.mef", "maxiter.cal", "rho_admm", "abstol.cal", "reltol.cal",
+                      "cv_min_train", "cv_k", "cv_window",
+                      "parallel", "n_workers", "restart_fit", "save_full_fits",
+                      "plots_per_grid_point")
+
+if (length(setdiff(names(cli), c(cli_run_settings, cli_fit_settings))) > 0)
+  stop("Unknown setting(s) on the command line, or setting(s) that cannot be overridden: ",
+       paste(setdiff(names(cli), c(cli_run_settings, cli_fit_settings)), collapse = ", "))
+
+apply_cli <- function(settings) {
+  # overwrite the settings named in `settings` with the values given on the command line
+  for (nm in intersect(names(cli), settings)) {
+    assign(nm, cli[[nm]], envir = globalenv())
+    cat(sprintf(" command line: %s <- %s\n", nm, paste(deparse(cli[[nm]]), collapse = "")))
+  }
+}
+
+
 # WHAT TO RUN ----------------------------------------------------------------
 # set to FALSE to skip a step (e.g. to refit with another method on the same
 # simulated data, or to redo the plots only)
@@ -27,6 +69,8 @@ scripts_path <- here::here("simulation_scripts", "GrOU")
 run_sim  <- FALSE   # the sampled paths for d = 20, Tsec = 1000, D1000 are already in results/
 run_fit  <- TRUE
 run_plot <- TRUE
+
+apply_cli(cli_run_settings)
 
 
 # SETTING --------------------------------------------------------------------
@@ -79,12 +123,19 @@ dir.create(out_path, recursive = TRUE, showWarnings = FALSE)
 
 
 ## save info setting ---------------------------------------------------------
+# (written under a temporary name first: several jobs sharing out_path can start at the
+#  same time without one of them reading a half-written file)
 setting_to_save <- file.path(out_path, "setting_info.RData")
+setting_tmp     <- paste0(setting_to_save, ".", Sys.getpid(), ".tmp")
 save(Tsec, delta, nT,
      W, d,
      theta0, Q, R, gamma0, q,
      sigmaeps,
-     file = setting_to_save)
+     file = setting_tmp)
+if (!file.rename(setting_tmp, setting_to_save)) {
+  file.copy(setting_tmp, setting_to_save, overwrite = TRUE)
+  unlink(setting_tmp)
+}
 
 #load(setting_to_save)
 
@@ -166,9 +217,12 @@ cv_window    <- "expanding"       # or "sliding"
 ## computation ---------------------------------------------------------------
 
 parallel         <- TRUE          # fit the replicates in parallel (future::multisession)
-n_workers        <- 10
-checkpoint_every <- 10            # save a checkpoint every this many replicates
-restart_fit      <- TRUE          # TRUE: start from scratch; FALSE: resume from checkpoint
+n_workers        <- as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", unset = "10"))
+                                  # in a Slurm job: the CPUs given to the job (--cpus-per-task);
+                                  # otherwise 10. Never more workers than replicates are started.
+restart_fit      <- FALSE         # FALSE: if a run with the same settings was interrupted, continue
+                                  #        it (each replicate is saved as soon as it is done);
+                                  # TRUE : always start from scratch
 save_full_fits   <- FALSE         # TRUE: keep gamma.hist, resids and J of every ADMM fit
                                   # (large: 2 x q x maxiter doubles per fit)
 
@@ -176,6 +230,11 @@ save_full_fits   <- FALSE         # TRUE: keep gamma.hist, resids and J of every
 ## plots ---------------------------------------------------------------------
 
 plots_per_grid_point <- TRUE      # "cal_grid": one set of plots per (lambda, rho_adapt)
+
+
+## command line overrides ----------------------------------------------------
+
+apply_cli(cli_fit_settings)
 
 
 ## run -----------------------------------------------------------------------

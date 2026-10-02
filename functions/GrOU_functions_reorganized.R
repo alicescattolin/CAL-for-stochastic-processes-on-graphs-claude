@@ -4,7 +4,9 @@
 # packages ----------------------------------------------------------------
 
 library(Matrix)
-library(tsDyn)
+# optional: tsDyn is only needed by c_grou_sim()/grou_sim() with method = "var".
+# Attached if installed, skipped otherwise (e.g. on a cluster).
+if (requireNamespace("tsDyn", quietly = TRUE)) library(tsDyn)
 library(psych)                                   # for trace of a matrix
 library(dplyr)
 library(future.apply)
@@ -1407,72 +1409,121 @@ run_mc_fits <- function(fit_fun, extract_fun, B,
                         parallel = FALSE,
                         verbose = TRUE,
                         checkpoint_file = NULL,
-                        checkpoint_every = 10,
-                        restart = TRUE) {
-  
+                        checkpoint_every = NULL,
+                        restart = TRUE,
+                        signature = NULL) {
+
+  # CHECKPOINTING (when checkpoint_file is given)
+  #   Every replicate is saved by the worker as soon as it finishes, in the folder
+  #   <checkpoint_file without .rds>_parts/rep_<i>.rds. An interrupted run (e.g. a cluster job
+  #   killed at its time limit) loses at most the replicates that were being fitted.
+  #   restart = FALSE : read what is already saved and fit only the missing replicates.
+  #   restart = TRUE  : delete what is saved and start from scratch.
+  #   When all replicates are done they are written to checkpoint_file and the _parts folder
+  #   is removed.
+  #
+  #   *checkpoint_every* : no longer used (kept so that existing calls still work). The
+  #                        replicates are not split into batches any more, so all the workers
+  #                        are busy all the time.
+  #   *signature*        : optional list of the settings of this run. It is saved with the
+  #                        checkpoint; resuming with a different signature stops with an
+  #                        error instead of silently mixing results of different settings.
+
   done <- list()
-  
+  parts_dir <- NULL
+
   if (!is.null(checkpoint_file)) {
-    if (restart && file.exists(checkpoint_file)) {
-      if (verbose)
-        cat(sprintf("\nrestart = TRUE: deleting existing checkpoint (%s) and starting from scratch\n",
-                    checkpoint_file))
-      file.remove(checkpoint_file)
-    } else if (file.exists(checkpoint_file)) {
-      ckpt <- readRDS(checkpoint_file)
-      if (!is.null(ckpt$B) && ckpt$B != B)
-        warning(sprintf("checkpoint was saved for B = %d, but B = %d was requested -- resuming anyway, but double-check this is intentional",
-                        ckpt$B, B))
-      done <- ckpt$results
-      if (verbose)
-        cat(sprintf("\nResuming from checkpoint: %d/%d replicates already done (%s, saved %s)\n",
-                    length(done), B, checkpoint_file, format(ckpt$timestamp)))
+    parts_dir <- paste0(sub("\\.rds$", "", checkpoint_file), "_parts")
+    sig_file  <- file.path(parts_dir, "signature.rds")
+
+    if (restart) {
+      if (file.exists(checkpoint_file) || dir.exists(parts_dir)) {
+        if (verbose)
+          cat(sprintf("\nrestart = TRUE: deleting existing checkpoint (%s) and starting from scratch\n",
+                      checkpoint_file))
+        unlink(checkpoint_file)
+        unlink(parts_dir, recursive = TRUE)
+      }
+    } else {
+      # settings of the interrupted run
+      if (!is.null(signature) && file.exists(sig_file) &&
+          !isTRUE(all.equal(readRDS(sig_file), signature)))
+        stop("The checkpoint in ", parts_dir, " was created with different settings. ",
+             "Use restart = TRUE (restart_fit <- TRUE) to start from scratch, or delete that folder.")
+
+      # consolidated checkpoint (all replicates of a completed call)
+      if (file.exists(checkpoint_file)) {
+        ckpt <- readRDS(checkpoint_file)
+        if (!is.null(ckpt$B) && ckpt$B != B)
+          warning(sprintf("checkpoint was saved for B = %d, but B = %d was requested -- resuming anyway, but double-check this is intentional",
+                          ckpt$B, B))
+        done <- ckpt$results
+      }
+
+      # replicates saved one by one
+      for (f in list.files(parts_dir, pattern = "^rep_[0-9]+\\.rds$", full.names = TRUE)) {
+        r <- tryCatch(readRDS(f), error = function(e) NULL)
+        if (!is.null(r))
+          done[[as.character(as.integer(sub("^rep_([0-9]+)\\.rds$", "\\1", basename(f))))]] <- r
+      }
+
+      done <- done[names(done) %in% as.character(seq_len(B))]
+      if (verbose && length(done) > 0)
+        cat(sprintf("\nResuming from checkpoint: %d/%d replicates already done (%s)\n",
+                    length(done), B, checkpoint_file))
     }
+
+    dir.create(parts_dir, recursive = TRUE, showWarnings = FALSE)
+    if (!is.null(signature)) saveRDS(signature, sig_file)
   }
-  
+
   remaining <- setdiff(seq_len(B), as.integer(names(done)))
-  
+
   if (length(remaining) == 0) {
     if (verbose) cat("\nAll replicates already completed per checkpoint file.\n")
   } else {
-    
+
     p <- progressor(along = remaining)
-    
+
     one_rep <- function(i) {
-      #if (verbose) cat("\n replicate:", i)
       t0 <- Sys.time()
       fit_obj <- fit_fun(i)
       elapsed <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+      res <- list(fit = fit_obj, time = elapsed, params = extract_fun(fit_obj))
+
+      # save this replicate now (written to a temporary name first, so that a job killed
+      # while writing never leaves a half-written rep_<i>.rds)
+      if (!is.null(parts_dir)) {
+        part <- file.path(parts_dir, sprintf("rep_%05d.rds", i))
+        saveRDS(res, paste0(part, ".tmp"))
+        file.rename(paste0(part, ".tmp"), part)
+      }
+
       p(sprintf("replicate %d done (%.1fs)", i, elapsed))   # <- reports progress live, from inside the worker
-      list(fit = fit_obj, time = elapsed, params = extract_fun(fit_obj))
+      res
     }
-    
-    batches <- split(remaining, ceiling(seq_along(remaining) / checkpoint_every))
-    
-    for (batch in batches) {
-      batch_results <- if (parallel) {
-        future_lapply(batch, one_rep, future.seed = TRUE)
-      } else {
-        lapply(batch, one_rep)
-      }
-      names(batch_results) <- as.character(batch)
-      done[names(batch_results)] <- batch_results
-      
-      if (!is.null(checkpoint_file)) {
-        saveRDS(list(results = done, B = B, timestamp = Sys.time()), checkpoint_file)
-        #if (verbose)
-        #  cat(sprintf("\n[checkpoint] saved %d/%d replicates -> %s\n",
-        #              length(done), B, checkpoint_file))
-      }
+
+    # future.chunk.size = 1: one replicate per task, handed to the first free worker
+    new_results <- if (parallel) {
+      future_lapply(remaining, one_rep, future.seed = TRUE, future.chunk.size = 1)
+    } else {
+      lapply(remaining, one_rep)
+    }
+    names(new_results) <- as.character(remaining)
+    done[names(new_results)] <- new_results
+
+    if (!is.null(checkpoint_file)) {
+      saveRDS(list(results = done, B = B, timestamp = Sys.time()), checkpoint_file)
+      unlink(parts_dir, recursive = TRUE)
     }
   }
-  
+
   # put results back in order 1..B
   results <- done[as.character(seq_len(B))]
-  
+
   fits  <- lapply(results, `[[`, "fit")
   times <- vapply(results, `[[`, "time", FUN.VALUE = numeric(1))
-  
+
   param_names <- names(results[[1]]$params)
   params <- setNames(
     lapply(param_names, function(nm) {
@@ -1480,7 +1531,7 @@ run_mc_fits <- function(fit_fun, extract_fun, B,
     }),
     param_names
   )
-  
+
   list(
     fits = fits,
     params = params,

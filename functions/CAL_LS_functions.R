@@ -5,8 +5,10 @@ library(here)
 library(pracma)
 library(Matrix)
 library(magrittr)
-library(ADMM)
-library(CVXR)
+# optional: ADMM and CVXR are only needed by admm.genlasso.cv() and constrained_lasso() below,
+# not by the GrOU scripts. Attached if installed, skipped otherwise (e.g. on a cluster).
+if (requireNamespace("ADMM", quietly = TRUE)) library(ADMM)
+if (requireNamespace("CVXR", quietly = TRUE)) library(CVXR)
 
 # here("CLASSO/FISTA","FISTA.R") %>% source()
 # from https://github.com/chenx26/FISTA/blob/master/FISTA.R

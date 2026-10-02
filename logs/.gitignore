@@ -1,0 +1,3 @@
+# Slurm log files (hpc/run_cGrOU.sh writes here)
+*
+!.gitignore

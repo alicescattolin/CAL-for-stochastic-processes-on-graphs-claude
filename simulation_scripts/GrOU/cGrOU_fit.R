@@ -85,8 +85,7 @@ if (!exists("cv_window"))    cv_window    <- "expanding"
 ## computation
 if (!exists("parallel"))         parallel         <- TRUE
 if (!exists("n_workers"))        n_workers        <- 10
-if (!exists("checkpoint_every")) checkpoint_every <- 10
-if (!exists("restart_fit"))      restart_fit      <- TRUE
+if (!exists("restart_fit"))      restart_fit      <- FALSE
 if (!exists("save_full_fits"))   save_full_fits   <- FALSE
 
 
@@ -290,22 +289,50 @@ if (fit_method == "cal_cv") {
 
 ## run over the replicates ---------------------------------------------------
 
-try(progressr::handlers(global = TRUE), silent = TRUE)
-progressr::handlers("txtprogressbar")   # or "progress" for a nicer bar (needs the `progress` package),
-# or "rstudio" if you want it in RStudio's own progress UI
+# progress: a bar in an interactive session; in a batch job one line per finished
+# replicate, so that the log shows how far the run is
+progress_handler <- if (interactive()) {
+  progressr::handler_txtprogressbar()   # or handler_progress() for a nicer bar (needs the `progress` package),
+                                        # or handler_rstudio() for RStudio's own progress UI
+} else {
+  progressr::make_progression_handler("log", reporter = list(
+    update = function(config, state, progression, ...) {
+      msg <- paste(state$message, collapse = "")
+      if (nzchar(msg))
+        message(sprintf("[%s] %s  (%d/%d)", format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
+                        msg, state$step, config$max_steps))
+    }), intrusiveness = 1, target = "void", enable = TRUE)
+}
 
 # workers are started once and reused by later calls of this script;
 # cGrOU_main.R releases them at the end with plan(sequential)
 if (parallel && !inherits(plan(), "multisession"))
-  plan(multisession, workers = n_workers)
+  plan(multisession, workers = min(n_workers, Bstima))
 
-res <- run_mc_fits(fit_fun, extract_fun,
-                   B = Bstima,
-                   parallel = parallel,
-                   checkpoint_file = file.path(out_path, paste0(fit_tag, "_checkpoint.rds")),
-                   checkpoint_every = checkpoint_every,
-                   verbose = TRUE,
-                   restart = restart_fit)
+# settings stored with the checkpoint: an interrupted run is resumed (restart_fit = FALSE)
+# only if they are unchanged
+fit_signature <- list(
+  fit_method = fit_method, adapt_weights = adapt_weights,
+  n.obs.stima = n.obs.stima, sampled_interval = sampled_interval,
+  lambda_grid = if (fit_method != "mef") lambda_grid.fit,
+  rho_adapt_grid = if (fit_method != "mef") rho_adapt_grid.fit,
+  maxiter.mef = maxiter.mef, maxiter.cal = maxiter.cal, rho_admm = rho_admm,
+  abstol.cal = abstol.cal, reltol.cal = reltol.cal,
+  cv = if (fit_method == "cal_cv") list(min_train, k_step, cv_window),
+  save_full_fits = save_full_fits
+)
+
+checkpoint_file <- file.path(out_path, paste0(fit_tag, "_checkpoint.rds"))
+
+res <- progressr::with_progress(
+  run_mc_fits(fit_fun, extract_fun,
+              B = Bstima,
+              parallel = parallel,
+              checkpoint_file = checkpoint_file,
+              verbose = TRUE,
+              restart = restart_fit,
+              signature = fit_signature),
+  handlers = progress_handler, enable = TRUE)
 
 n_failed <- sum(is.na(res$params$niter))
 if (n_failed > 0)
@@ -368,9 +395,14 @@ if (fit_method == "cal_cv") {
 saveRDS(fit_res, file.path(out_path, paste0(fit_tag, ".rds")))
 cat("\n Fit saved in: ", file.path(out_path, paste0(fit_tag, ".rds")), "\n")
 
-# ## to recover from checkpoint
-# ckpt <- readRDS(file.path(out_path, paste0(fit_tag, "_checkpoint.rds")))$results
-# gammahat <- sapply(ckpt, function(r) r$params$gamma)   # q x (replicates done so far)
+# the run is complete: the checkpoint is not needed any more. A checkpoint left in out_path
+# therefore always belongs to an interrupted run.
+unlink(checkpoint_file)
+
+# ## to look at the replicates of an interrupted run
+# parts <- list.files(file.path(out_path, paste0(fit_tag, "_checkpoint_parts")),
+#                     pattern = "^rep_", full.names = TRUE)
+# gammahat <- sapply(parts, function(f) readRDS(f)$params$gamma)   # q x (replicates done so far)
 
 
 script_elapsed <- difftime(Sys.time(), script_t0, units = "mins")
