@@ -1,0 +1,7 @@
+# Store text files with LF in the repository on every platform
+# (avoids "LF will be replaced by CRLF" noise and whole-file diffs).
+* text=auto
+*.pdf binary
+*.png binary
+*.rds binary
+*.RData binary

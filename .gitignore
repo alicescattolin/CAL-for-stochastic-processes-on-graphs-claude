@@ -1,0 +1,31 @@
+# ---- simulation outputs: kept on disk / OneDrive, not in git ----
+results/*
+!results/README.md
+
+# ---- profiling output ----
+profiling/
+*.Rprofvis
+
+# ---- R session files ----
+.Rhistory
+.RData
+.Rapp.history
+.Ruserdata
+.Rproj.user/
+.Renviron
+
+# ---- data dumps / checkpoints, wherever they are ----
+*.rds
+*.RData
+*.rda
+
+# ---- OS / editors ----
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
+*.tmp
+
+# ---- Obsidian ----
+.obsidian/
+.trash/

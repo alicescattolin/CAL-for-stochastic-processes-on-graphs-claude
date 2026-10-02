@@ -8,7 +8,7 @@ library(igraph)
 library(tidygraph)
 library(ggraph)
 
-source(here::here("graph", "graph_functions.R"))
+source(here::here("functions", "graph_functions.R"))
 # I think there is amistake and the function rW should be the one defined in GVAR_functions.R
 # TO DO: check if it gives the networks for n = 10 and n = 5
 
@@ -20,7 +20,7 @@ n = 70
 sparsity = 0.9*n^2
 W <- rW(n=n, adj = FALSE, sparsity = sparsity, seed = 2)
 rownames(W) <- colnames(W) <- paste0("",1:n)
-write.csv(W, file = here("graph",paste0("W_",n,"nodes.csv")),
+write.csv(W, file = here("simulation_scripts", "graph", paste0("W_",n,"nodes.csv")),
           row.names = FALSE)
 
 
@@ -28,19 +28,19 @@ write.csv(W, file = here("graph",paste0("W_",n,"nodes.csv")),
 n = 3
 sparsity = round(3^2*0.4)
 W <- rW(n=n, adj = TRUE, sparsity = sparsity, seed = 2)
-write.csv(W, file = here("graph",paste0("W_",n,"nodes.csv")),
+write.csv(W, file = here("simulation_scripts", "graph", paste0("W_",n,"nodes.csv")),
           row.names = FALSE)
 
 n = 5
 sparsity = round(25*0.4)
 W <- rW(n=n, adj = TRUE, sparsity = sparsity, seed = 2)
-write.csv(W, file = here("graph",paste0("W_",n,"nodes.csv")),
+write.csv(W, file = here("simulation_scripts", "graph", paste0("W_",n,"nodes.csv")),
           row.names = FALSE)
 
 n = 20
 sparsity = round((n^2)*0.7)
 W <- rW(n=n, adj = TRUE, sparsity = sparsity, seed = 2)
-write.csv(W, file = here("graph",paste0("W_",n,"nodes.csv")),
+write.csv(W, file = here("simulation_scripts", "graph", paste0("W_",n,"nodes.csv")),
           row.names = FALSE)
 
 
@@ -54,7 +54,7 @@ rownames(W) <- colnames(W) <- paste0("",1:n)
 # plot graph --------------------------------------------------------------
 
 graph <- graph_from_adjacency_matrix(W, mode = "undirected", weighted = TRUE)
-pdf(here("graph_10nodes.pdf"), width = 8, height = 6)
+pdf(here("simulation_scripts", "graph", "graph_10nodes.pdf"), width = 8, height = 6)
 plot.igraph(graph, main = "Graph structure",
             vertex.color = "#D8D0F0",
             vertex.size = 10)
@@ -101,7 +101,7 @@ ggraph(graph, layout = "stress") +
   )
 
 ggsave(
-  filename = here("graph",paste0("network_",n,"nodes_70s.pdf")),    # or .svg, .png
+  filename = here("simulation_scripts", "graph", paste0("network_",n,"nodes_70s.pdf")),    # or .svg, .png
   width = 7,
   height = 7,
   dpi = 300                         # only matters for .png
