@@ -37,7 +37,7 @@ Other settings moved to main: `maxiter.mef`, `maxiter.cal`, `rho_admm`, `abstol.
 - Paths pointed to `simulation_studies/` (folder does not exist) → now `simulation_scripts/` for inputs and `results/GrOU/W<d>/Tsec<Tsec>/` for outputs; the output folder is created if missing.
 - `cGrOU_plot.R`: `results = cal_cv_summary` overwrote the file just loaded, `n.obs.stima = 1000` was hard-coded, and the file name did not match what the fit script saved. The name now comes from `grou_fit_tag()` in both scripts.
 - Boxplot subtitles showed the sampling frequency as `Delta`; they now show the sampled interval.
-- `handlers()` was called without `progressr::` and `plan(sequential)` was never called: workers are now started once, reused across `n.obs.stima`, and released at the end of main.
+- `plan(multisession)` was called again at every `n.obs.stima` and `plan(sequential)` was commented out: workers are now started once, reused across `n.obs.stima`, and released at the end of main.
 - `n.obs.stima` larger than the sample now stops with an error (was only a message).
 - CV fold sizes were defined only for `n.obs.stima` = 1000, 5000, 10000; other values now default to `min_train = n/2`, `k = n/10`.
 - Sampling indices are computed with `round()`/`seq()` (same values, safe against floating point).
@@ -64,7 +64,7 @@ Other settings moved to main: `maxiter.mef`, `maxiter.cal`, `rho_admm`, `abstol.
 
 **Noticed, not changed**
 
-- [ ] `cal_mef_admm`: `rho` is doubled/halved during the iterations but the scaled dual `u` is not rescaled. On the test data the ADMM then never converges (primal residual stays around 0.1 to 0.7 after 3000 iterations) and returns a different, sparser `z` than the converged solution. See the next entry if fixed.
+- [ ] `cal_mef_admm`: `rho` is doubled/halved during the iterations but the scaled dual `u` is not rescaled. On the test data the ADMM then never converges (primal residual stays around 0.1 to 0.7 after 3000 iterations) and returns a different, sparser `z` than the converged solution. With `u` rescaled, or with `rho` fixed, it converges in about 100 to 300 iterations. Reference: Boyd et al. (2011), *Distributed Optimization and Statistical Learning via the ADMM*, Found. Trends Mach. Learn. 3(1), Section 3.4.1. **Decision pending.**
 - [ ] `mat_to_par` (`GVAR_functions.R`): when the matrix is not exactly "star", `theta1` is computed from the first row only (`rowSums(mat)[1] - theta2`).
 - [ ] `cv_cal_mef`: if the first-stage fit fails in a fold, the comment says "fall back to no adaptive weighting", but `fit_adapt = NULL` is passed and the fold ends up as `NA`.
 - [ ] `cv_lambda_cal_mef_admm` and `d_loss_mef_constrained` call other functions with outdated arguments (`weights =`, `vec.r` passed in the place of `R_sparse`). Not used by the scripts.
