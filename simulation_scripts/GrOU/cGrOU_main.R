@@ -1,62 +1,86 @@
 
 # MAIN FOR MC SIMULATIONS FOR GrOU MODEL
+#
+# Graph Ornstein-Uhlenbeck process with unknown graph topology.
+# This script holds ALL the settings and calls, in order:
+#
+#   cGrOU_sim.R    simulate B paths on the fine grid and sample them
+#   cGrOU_fit.R    fit the model on each replicate (see `fit_method` below)
+#   cGrOU_plot.R   summary tables and plots
+#
+# The three scripts read their settings from the global environment. Each one has
+# defaults, so it can also be run on its own once setting_info.RData exists.
 
 library(here)
 library(magrittr)
-#library(expm)
 
-#source(here::here("cLASSO/calasso_functions.R"))
-source(here::here("functions/CAL_LS_functions.R"))
+source(here::here("functions/CAL_LS_functions.R"))            # build_basis_nemo()
 source(here::here("functions/GrOU_functions_reorganized.R"))
 
-# SETTING -----------------------------------------------------
-
-## time  ----------------------------------------------------------------                                   
-Tsec <- 1000                                        # length of time interval to in sec
-delta = 1 / 1e4
-nT = Tsec / delta                                 # number of time points
+scripts_path <- here::here("simulation_scripts", "GrOU")
 
 
-## graph  ----------------------------------------------------------------
-d <- 20                                           # number of electrods
-W <- read.csv2(here("simulation_studies/graph", paste0("W_",d,"nodes.csv")), sep=",", dec = ".")
+# WHAT TO RUN ----------------------------------------------------------------
+# set to FALSE to skip a step (e.g. to refit with another method on the same
+# simulated data, or to redo the plots only)
+
+run_sim  <- TRUE
+run_fit  <- TRUE
+run_plot <- TRUE
+
+
+# SETTING --------------------------------------------------------------------
+
+## time  ---------------------------------------------------------------------
+Tsec  <- 1000                                     # length of time interval in sec
+delta <- 1 / 1e4                                  # step of the simulation grid
+nT    <- round(Tsec / delta)                      # number of simulated time points
+
+
+## graph  --------------------------------------------------------------------
+d <- 20                                           # number of nodes
+W <- read.csv2(here::here("simulation_scripts", "graph", paste0("W_", d, "nodes.csv")),
+               sep = ",", dec = ".")
 W <- as.matrix(W)
-
 
 Wbar <- (rowSums(W)^(-1) %>% diag()) %*% W
 
-theta0 = c(0.5, 0.9)
-Q <- theta0[2]*diag(d) + theta0[1]*Wbar
+theta0 <- c(0.5, 0.9)                             # (network effect, momentum effect)
+Q <- theta0[2] * diag(d) + theta0[1] * Wbar
 
-max_eigen_dyn_mat <- eigen(expm(-0.1*Q), only.values = TRUE)$values %>%
+# NOTE: expm() below (and inside the GrOU functions) resolves to Matrix::expm,
+# because Matrix is attached after pracma.
+max_eigen_dyn_mat <- eigen(expm(-0.1 * Q), only.values = TRUE)$values %>%
   Mod() %>%
   max()
 
 
-## contraints matrix ---------------------------------------------------------
+## constraints matrix --------------------------------------------------------
+# unknown graph: vec(Q) = R gamma, constant diagonal and constant row sums
 
-R = build_basis_nemo(d) %>% as.matrix()
-gamma0 = solve(t(R)%*%R) %*% t(R) %*% c(Q)
-gamma0 = ifelse(abs(gamma0) <= 1e-12, 0, gamma0)
+R <- build_basis_nemo(d) %>% as.matrix()
+gamma0 <- solve(t(R) %*% R) %*% t(R) %*% c(Q)
+gamma0 <- ifelse(abs(gamma0) <= 1e-12, 0, gamma0)
 
-#R = build_basis_nemo(n, graph_known = TRUE, Sg = W) %>% as.matrix()
+# known graph (2 parameters):
+#R = build_basis_nemo(d, graph_known = TRUE, Sg = W) %>% as.matrix()
 #gamma0 = c(theta0[2], theta0[1])   # momentum effect, network effect
 
-q = ncol(R)
+q <- ncol(R)
 
 
 ## innovation ----------------------------------------------------------------
+sigmaeps <- 1
 
-sigmaeps = 1
-
-                                        
 
 ## output path ---------------------------------------------------------------
-out_path = here::here(paste0("simulation_studies/GrOU/W",d,"/Tsec", Tsec))
+out_path <- here::here("results", "GrOU", paste0("W", d), paste0("Tsec", Tsec))
+dir.create(out_path, recursive = TRUE, showWarnings = FALSE)
+
 
 ## save info setting ---------------------------------------------------------
-setting_to_save = here::here(out_path, "setting_info.RData")
-save(Tsec, delta, nT, 
+setting_to_save <- file.path(out_path, "setting_info.RData")
+save(Tsec, delta, nT,
      W, d,
      theta0, Q, R, gamma0, q,
      sigmaeps,
@@ -65,149 +89,131 @@ save(Tsec, delta, nT,
 #load(setting_to_save)
 
 
-# SIMULATION  and SAMPLE -----------------------------------------------------
+# SIMULATION and SAMPLE ------------------------------------------------------
 
-cat("\n SIMULATION and SAMPLE STARTED. \n")
+B <- 10                           # number of replicates
+sampling_freq_on_sim <- 1/1000    # sampling frequency on the simulation grid:
+                                  # observed Delta = delta / sampling_freq_on_sim
+save_ysim <- FALSE                # TRUE: also save the paths on the fine grid
+                                  # (d x nT doubles per replicate: 1.6 GB each with
+                                  #  d = 20, nT = 1e7). Seeds are fixed per replicate,
+                                  #  so the paths can always be regenerated.
 
-B = 10                           # number of replicates
-sampling_freq_on_sim = 1/1000     # sampling frequency
-
-source(here("simulation_studies/GrOU/cGrOU_mc_sim.R"))
-
-rm(y_sim)
-
-cat("\n SIMULATION and SAMPLE FINISHED. \n")
-
-# FIT -----------------------------------------------------
-
-Bstima = 10
-
+if (run_sim) {
+  cat("\n SIMULATION and SAMPLE STARTED. \n")
+  source(file.path(scripts_path, "cGrOU_sim.R"))
+  cat("\n SIMULATION and SAMPLE FINISHED. \n")
+}
 
 
-## cMEF -----------------------------------------------------
+# FIT ------------------------------------------------------------------------
 
-# # Constrained Martingale Estimating Functions
-# plan(multisession, workers = 8)
-# cmef_res <- run_mc_fits(
-#   fit_fun = function(i) {
-#     mef_gauss_newton(y_sampled[[i]][,1:5000], R, Delta = sampled_interval, maxiter = maxiter.cmef)
-#   },
-#   extract_fun = function(fit) {
-#     gamma <- fit$gamma
-#     list(gamma = gamma, kappa = R %*% gamma)
-#   },
-#   B = Bstima,
-#   parallel = TRUE,
-#   checkpoint_file = (here::here(out_path, "mef_checkpoint.rds")),
-#   checkpoint_every = 10,
-#   verbose = TRUE,
-#   restart = TRUE
-# )
-# 
-# fit.cmef      <- cmef_res$fits
-# gammahat.cmef <- cmef_res$params$gamma      # q x Bstima
-# kappahat.cmef <- cmef_res$params$kappa      # d^2 x Bstima
-# time.cmef     <- cmef_res$time              # per-fit seconds
-# time.cmef_avg <- cmef_res$time_summary["mean"]
-# 
-# plan(sequential)
-# 
-# 
-# fit_to_save = here::here(out_path, paste0("D",1/sampling_freq_on_sim,"_rep", Bstima, "_cMEF_fit.RData"))
-# saveRDS(list(Bstima = Bstima,
-#              sampled_interval = sampled_interval, 
-#              n.obs = n.obs,
-#              fit.cmef = fit.cmef,
-#              gammahat.cmef = gammahat.cmef,
-#              kappahat.cmef = kappahat.cmef,
-#              time.cmef = time.cmef,
-#              time.cmef_avg = time.cmef_avg),
-#      file = fit_to_save)
+## estimator -----------------------------------------------------------------
+
+fit_method <- "cal_cv"
+#   "mef"       (a) unpenalised estimator, mef_gauss_newton()
+#   "cal_grid"  (b) penalised estimator, cal_mef_admm() on the full sample for every
+#                   (lambda, rho_adapt) in lambda_grid x rho_adapt_grid.
+#                   One lambda and one rho_adapt = a single fixed-penalty fit.
+#   "cal_cv"    (c) penalised estimator with (lambda, rho_adapt) selected by
+#                   cross-validation, cv_cal_mef(), then refit on the full sample.
+#                   A grid of length 1 is held fixed; if both have length 1 there
+#                   is nothing to select and CV is skipped.
+
+adapt_weights <- "mef"            # used by (b) and (c)
+#   "mef"     adaptive weights from a first-stage unpenalised fit   -> CAL
+#   "gamma0"  adaptive weights from the true parameter              -> oracle CAL
+#   "none"    no adaptive weights (fit_adapt = FALSE)               -> plain lasso;
+#             rho_adapt_grid is ignored
+
+lambda_grid    <- 10^(seq(-1, 1, length.out = 5))
+# lambda_grid    <- c(0.001, 0.005, 0.01, 0.05, 0.1)
+# lambda_grid    <- 1                                  # single value
+
+rho_adapt_grid <- c(0.5, 1, 2)
+# rho_adapt_grid <- c(2, 4, 10)
+# rho_adapt_grid <- 1                                  # single value
 
 
+## sample used in the fit ----------------------------------------------------
 
-## CAL -----------------------------------------------------
+Bstima <- 10                      # number of replicates to fit (<= B)
 
-cat("\n FIT STARTED. \n")
-
-
-# One call of the script
-# t0 <- Sys.time()
-# cat(sprintf("Started:  %s\n", format(t0, "%Y-%m-%d %H:%M:%S")))
-# 
-# source(here("simulation_studies/GrOU/cGrOU_mc_fit.R"))
-# 
-# t1 <- Sys.time()
-# cat(sprintf("Finished: %s\n", format(t1, "%Y-%m-%d %H:%M:%S")))
+n.obs.stima.grid <- c(5000, 10000)  # number of observations used in the fit;
+                                    # the fit (and plots) are repeated for each value
 
 
-# Multiple calls of the script in different settings:
+## algorithm -----------------------------------------------------------------
 
-# freqs <- c(1/100, 1/1000)
-# freqs <- 1/1000
-
-# lambda_grid <- c(2)
-
-# rho_grid <- c(1)
-
+maxiter.mef <- 100                # Gauss-Newton iterations (unpenalised / first stage)
+maxiter.cal <- 1000               # ADMM iterations
+rho_admm    <- 1                  # initial ADMM penalty parameter
+abstol.cal  <- 1e-6               # ADMM tolerances, used in CV fits and final fits
+reltol.cal  <- 1e-6
 
 
-n.obs.stima.grid <- c(5000, 10000)
+## cross-validation (only "cal_cv") ------------------------------------------
+# leave-k-out future splits, see leave_k_out_future_splits()
+
+cv_min_train <- NULL              # width of the first training block
+cv_k         <- NULL              # size of each test block
+cv_window    <- "expanding"       # or "sliding"
+# NULL = defaults chosen from n.obs.stima in cGrOU_fit.R:
+#   n.obs.stima  1000 -> min_train  500, k  100
+#   n.obs.stima  5000 -> min_train 1000, k 1000
+#   n.obs.stima 10000 -> min_train 5000, k 1000
+#   otherwise         -> min_train n/2,  k n/10
+
+
+## computation ---------------------------------------------------------------
+
+parallel         <- TRUE          # fit the replicates in parallel (future::multisession)
+n_workers        <- 10
+checkpoint_every <- 10            # save a checkpoint every this many replicates
+restart_fit      <- TRUE          # TRUE: start from scratch; FALSE: resume from checkpoint
+save_full_fits   <- FALSE         # TRUE: keep gamma.hist, resids and J of every ADMM fit
+                                  # (large: 2 x q x maxiter doubles per fit)
+
+
+## plots ---------------------------------------------------------------------
+
+plots_per_grid_point <- TRUE      # "cal_grid": one set of plots per (lambda, rho_adapt)
+
+
+## run -----------------------------------------------------------------------
 
 t0 <- Sys.time()
 cat(sprintf("\n Started:  %s\n", format(t0, "%Y-%m-%d %H:%M:%S")))
-#for (f in freqs) {
-#  cat(sprintf("\n\n================ sampling_freq_on_sim = %s ================\n\n", f))
-  #for(l in lambda_grid){
-  #  for(r in rho_grid){
-      #cat(paste0("\n ================ lambda = ", l, " rho = ", r, "  ================\n"))
-      
-      for(ns in n.obs.stima.grid){
-        cat(paste0("\n ================ n.obs.stima = ", ns, "  ================\n"))
-  
-        #sampling_freq_on_sim <- f
-        #lam_fixed <- l
-        #rho_adapt_fixed <- r
-        n.obs.stima <- ns
-        
-        source(here("simulation_studies/GrOU/cGrOU_mc_fit.R"))
-      }
-#    }
-#  }
-#}
+
+for (ns in n.obs.stima.grid) {
+  cat(paste0("\n ================ n.obs.stima = ", ns, "  ================\n"))
+
+  n.obs.stima <- ns
+
+  if (run_fit) {
+    cat("\n FIT STARTED. \n")
+    source(file.path(scripts_path, "cGrOU_fit.R"))
+    cat("\n FIT FINISHED. \n")
+  }
+
+  if (run_plot)
+    source(file.path(scripts_path, "cGrOU_plot.R"))
+}
+
+if (parallel) future::plan(future::sequential)    # release the workers
+
 t1 <- Sys.time()
-cat(sprintf("Finished: %s\n", format(t1, "%Y-%m-%d %H:%M:%S")))
-
-cat("\n FIT FINISHED. \n")
-
-## VAR -----------------------------------------------------
+cat(sprintf("\n Finished: %s\n", format(t1, "%Y-%m-%d %H:%M:%S")))
 
 
-
-## PLOTS -----------------------------------------------------
-
-# freqs <- 1/1000
-# 
-# lambda_grid <- c(0.01, 1, 100)
-# rho_grid <- c(1,2,4,10)
-# 
-# for(l in lambda_grid){
-#   for(r in rho_grid){
-#     for (f in freqs) {
-#       
-#       t0 <- Sys.time()
-#       cat(sprintf("\n\n================ sampling_freq_on_sim = %s ================\n\n", f))
-#       cat(sprintf("Started:  %s\n", format(t0, "%Y-%m-%d %H:%M:%S")))
-#       
-#       cat(paste0("\n ================ lambda = ", l, " rho = ", r, "  ================\n"))
-#       
-#       sampling_freq_on_sim <- f
-#       lam_fixed <- l
-#       rho_adapt_fixed <- r
-#       source(here("simulation_studies/GrOU/cGrOU_plot_cv.R"))
-#       
-#       t1 <- Sys.time()
-#       cat(sprintf("Finished: %s\n", format(t1, "%Y-%m-%d %H:%M:%S")))
-#     }
-#   }
+# To compare several settings in one go, wrap the loop above, e.g.
+#
+# for (f in c(1/100, 1/1000)) {            # sampling frequencies (needs run_sim per f)
+#   sampling_freq_on_sim <- f
+#   source(file.path(scripts_path, "cGrOU_sim.R"))
+#   for (ns in n.obs.stima.grid) { ... }
 # }
+
+
+## VAR -----------------------------------------------------------------------
+

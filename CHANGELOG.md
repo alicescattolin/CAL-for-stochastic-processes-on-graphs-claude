@@ -7,6 +7,68 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-02
 
+### 3. GrOU Monte Carlo scripts: three fit methods selectable from the main script
+
+Files: `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_sim.R`, `cGrOU_fit.R`, `cGrOU_plot.R`
+
+**`cGrOU_main.R`** now holds all the settings.
+
+| Setting | Values | Meaning |
+|---|---|---|
+| `run_sim`, `run_fit`, `run_plot` | `TRUE` / `FALSE` | skip a step, e.g. refit other methods on the same data |
+| `fit_method` | `"mef"` | (a) unpenalised estimator, `mef_gauss_newton()` |
+| | `"cal_grid"` | (b) `cal_mef_admm()` on the full sample for every (`lambda`, `rho_adapt`) of the grid |
+| | `"cal_cv"` | (c) (`lambda`, `rho_adapt`) chosen by `cv_cal_mef()`, then refit on the full sample |
+| `adapt_weights` | `"mef"` | weights from a first-stage unpenalised fit (CAL), **default** |
+| | `"gamma0"` | weights from the true parameter (oracle CAL) |
+| | `"none"` | `fit_adapt = FALSE`, plain constrained lasso; `rho_adapt_grid` is ignored |
+| `lambda_grid`, `rho_adapt_grid` | vectors | a single value is allowed in both |
+
+Special cases:
+
+- (b) with one `lambda` and one `rho_adapt` = single fixed-penalty fit.
+- (c) with one grid of length 1: that hyperparameter is held fixed and CV runs over the other.
+- (c) with both of length 1: nothing to select, CV is skipped and the model is fitted directly (identical to (b), checked).
+
+Other settings moved to main: `maxiter.mef`, `maxiter.cal`, `rho_admm`, `abstol.cal`, `reltol.cal`, `cv_min_train`, `cv_k`, `cv_window`, `parallel`, `n_workers`, `checkpoint_every`, `restart_fit`, `save_full_fits`, `save_ysim`, `plots_per_grid_point`.
+
+**Bugs fixed**
+
+- Paths pointed to `simulation_studies/` (folder does not exist) → now `simulation_scripts/` for inputs and `results/GrOU/W<d>/Tsec<Tsec>/` for outputs; the output folder is created if missing.
+- `cGrOU_plot.R`: `results = cal_cv_summary` overwrote the file just loaded, `n.obs.stima = 1000` was hard-coded, and the file name did not match what the fit script saved. The name now comes from `grou_fit_tag()` in both scripts.
+- Boxplot subtitles showed the sampling frequency as `Delta`; they now show the sampled interval.
+- `handlers()` was called without `progressr::` and `plan(sequential)` was never called: workers are now started once, reused across `n.obs.stima`, and released at the end of main.
+- `n.obs.stima` larger than the sample now stops with an error (was only a message).
+- CV fold sizes were defined only for `n.obs.stima` = 1000, 5000, 10000; other values now default to `min_train = n/2`, `k = n/10`.
+- Sampling indices are computed with `round()`/`seq()` (same values, safe against floating point).
+- Simulation timing message said minutes but printed seconds.
+
+**Behaviour changes to be aware of**
+
+- Default adaptive weights are now the first-stage fit (`"mef"`); the previous active code used the true `gamma0`.
+- In (b) and (c) the first-stage fit is computed once per replicate (or per fold) and reused over the grid.
+- `abstol`/`reltol` = `1e-6` for all ADMM fits. Before, CV fits used `1e-8` and the final fit `1e-6`.
+- Fine-grid paths are not kept unless `save_ysim = TRUE` (20 nodes, `nT = 1e7`: 1.6 GB per replicate). Seeds are unchanged (`set.seed(i*2)`), so paths are reproducible.
+- ADMM fits are stored without `gamma.hist`, `resids`, `J` unless `save_full_fits = TRUE`.
+- A fit that throws an error is stored as `NA` (with the message in `fit_res$fits`) and the run continues; the plot script drops those replicates and reports how many.
+- Superseded commented code was removed from the fit script (still in git history, commit `eb6e1c7`). Timing notes and the commented network-plot block are kept.
+
+**Outputs** (in `results/GrOU/W<d>/Tsec<Tsec>/`)
+
+- `<fit_tag>.rds`: list with `gammahat`, `kappahat`, `niter`, `fits`, `times`, `meta`; plus `grid` for (b), and `best_lambda`, `best_rho_adapt` for (c). For (b), `gammahat` is `[q x Bstima x G]` and `kappahat` is `[d^2 x Bstima x G]`, with `G` = number of grid points.
+- `<fit_tag>_summary.csv`: one row per fit configuration with bias/MSE of theta, MSE of gamma and kappa, support recovery, mean number of iterations, share of fits stopped by `maxiter`.
+- `<fit_tag>_selected.csv`: (c) only, how often each (`lambda`, `rho_adapt`) was selected.
+- `plots/<fit_tag>_*.pdf`: boxplots of gammahat and thetahat, zero pattern; for (b) with several grid points also boxplots across the grid.
+
+**Tested** in R 4.3.3 on small settings (5 nodes, 4 replicates; 20 nodes, 2 replicates): all three methods, the three weight options, single-value grids, parallel and sequential, resume from checkpoint, plot-only run. The full default setting (20 nodes, `Tsec = 1000`) was not run.
+
+**Noticed, not changed**
+
+- [ ] `cal_mef_admm`: `rho` is doubled/halved during the iterations but the scaled dual `u` is not rescaled. On the test data the ADMM then never converges (primal residual stays around 0.1 to 0.7 after 3000 iterations) and returns a different, sparser `z` than the converged solution. See the next entry if fixed.
+- [ ] `mat_to_par` (`GVAR_functions.R`): when the matrix is not exactly "star", `theta1` is computed from the first row only (`rowSums(mat)[1] - theta2`).
+- [ ] `cv_cal_mef`: if the first-stage fit fails in a fold, the comment says "fall back to no adaptive weighting", but `fit_adapt = NULL` is passed and the fold ends up as `NA`.
+- [ ] `cv_lambda_cal_mef_admm` and `d_loss_mef_constrained` call other functions with outdated arguments (`weights =`, `vec.r` passed in the place of `R_sparse`). Not used by the scripts.
+
 ### 2. Fix plain-lasso fit in `cal_mef_admm`, add `grou_fit_tag()`
 
 File: `functions/GrOU_functions_reorganized.R`

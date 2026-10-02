@@ -1,85 +1,157 @@
 # fit of constrained GrOU --- Monte Carlo replicates
+#
+# Three estimators, chosen with `fit_method` (set in cGrOU_main.R):
+#
+#   "mef"       (a) unpenalised constrained MEF estimator       mef_gauss_newton()
+#   "cal_grid"  (b) penalised estimator on the full sample for every
+#                   (lambda, rho_adapt) of the grid             cal_mef_admm()
+#   "cal_cv"    (c) penalised estimator, (lambda, rho_adapt) chosen by
+#                   cross-validation, then refit on the full sample
+#                                                               cv_cal_mef() + cal_mef_admm()
+#
+# For (b) and (c), `adapt_weights` sets the penalty weights:
+#   "mef"     first-stage unpenalised fit   (constrained adaptive lasso, CAL)
+#   "gamma0"  true parameter                (oracle CAL)
+#   "none"    no weights, fit_adapt = FALSE (plain constrained lasso)
+#
+# Output: <out_path>/<fit_tag>.rds, see the list `fit_res` at the end.
 
 script_t0 <- Sys.time()
 cat(sprintf("\n Started:  %s\n", format(script_t0, "%Y-%m-%d %H:%M:%S")))
 
 # packages ----------------------------------------------------------------
 library(here)
-library(pracma)
 library(future)
 library(future.apply)
 
 source(here::here("functions/GrOU_functions_reorganized.R"))
-#source(here::here("GrOU/code/GrOU_plots.R"))
-#source(here::here("VARMA/GVARMA/Gvar-theta/GVAR_functions.R"))
-#source(here::here("cLASSO/calasso_functions.R"))
 
 
 # setting -----------------------------------------------------------------
 
-if (!exists("Tsec")) Tsec = 100
-if (!exists("d"))    d = 20
+if (!exists("Tsec")) Tsec <- 100
+if (!exists("d"))    d <- 20
 
 ## outputs path
 if (!exists("out_path"))
-    out_path = here::here(paste0("simulation_studies/GrOU/W",d,"/Tsec", Tsec))
+  out_path <- here::here("results", "GrOU", paste0("W", d), paste0("Tsec", Tsec))
 
-## load setting info
-if (!exists("R"))
-  load(here::here(out_path, "setting_info.RData"))
+## load setting info: Tsec, delta, nT, W, d, theta0, Q, R, gamma0, q, sigmaeps
+load(file.path(out_path, "setting_info.RData"))
 
 ## load sample
 if (!exists("sampling_freq_on_sim")) sampling_freq_on_sim <- 1/1000
-sampling_info    <- readRDS(here::here(out_path, paste0("D",1/sampling_freq_on_sim,"_sampling_info.rds")))
+D_tag <- paste0("D", round(1 / sampling_freq_on_sim))
+
+sampling_info    <- readRDS(file.path(out_path, paste0(D_tag, "_sampling_info.rds")))
 sampled_interval <- sampling_info$sampled_interval
 n.obs            <- sampling_info$n.obs
+if (!exists("B")) B <- sampling_info$B
 
-# .RData
-# load(here::here(out_path, paste0("D",1/sampling_freq_on_sim,"_rep", B,"_ysampled.RData")))
+y_sampled <- readRDS(file.path(out_path, paste0(D_tag, "_rep", B, "_ysampled.rds")))
 
-# .rds
-y_sampled <- readRDS(here::here(out_path, paste0("D",1/sampling_freq_on_sim,"_rep", B,"_ysampled.rds")))
+## sample used in the fit
+if (!exists("n.obs.stima")) n.obs.stima <- n.obs
+if (n.obs.stima > ncol(y_sampled[[1]]))
+  stop("n.obs.stima = ", n.obs.stima, " is larger than the number of sampled observations (",
+       ncol(y_sampled[[1]]), ").")
 
-if( !exists("n.obs.stima") ) {
-  if(sampling_freq_on_sim == 1/100){
-    n.obs.stima = 5000
-  } else if(sampling_freq_on_sim == 1/1000)
-    n.obs.stima = n.obs
+if (!exists("Bstima")) Bstima <- B
+if (Bstima > length(y_sampled))
+  stop("Bstima = ", Bstima, " is larger than the number of simulated replicates (",
+       length(y_sampled), ").")
+
+## estimator
+if (!exists("fit_method"))     fit_method     <- "cal_cv"   # "mef", "cal_grid", "cal_cv"
+if (!exists("adapt_weights"))  adapt_weights  <- "mef"      # "mef", "gamma0", "none"
+if (!exists("lambda_grid"))    lambda_grid    <- 10^(seq(-1, 1, length.out = 5))
+if (!exists("rho_adapt_grid")) rho_adapt_grid <- c(0.5, 1, 2)
+
+fit_method    <- match.arg(fit_method,    c("mef", "cal_grid", "cal_cv"))
+adapt_weights <- match.arg(adapt_weights, c("mef", "gamma0", "none"))
+
+## algorithm
+if (!exists("maxiter.mef")) maxiter.mef <- 100
+if (!exists("maxiter.cal")) maxiter.cal <- 1000
+if (!exists("rho_admm"))    rho_admm    <- 1
+if (!exists("abstol.cal"))  abstol.cal  <- 1e-6
+if (!exists("reltol.cal"))  reltol.cal  <- 1e-6
+
+## cross-validation
+if (!exists("cv_min_train")) cv_min_train <- NULL
+if (!exists("cv_k"))         cv_k         <- NULL
+if (!exists("cv_window"))    cv_window    <- "expanding"
+
+## computation
+if (!exists("parallel"))         parallel         <- TRUE
+if (!exists("n_workers"))        n_workers        <- 10
+if (!exists("checkpoint_every")) checkpoint_every <- 10
+if (!exists("restart_fit"))      restart_fit      <- TRUE
+if (!exists("save_full_fits"))   save_full_fits   <- FALSE
+
+
+# preparation -------------------------------------------------------------
+
+## quantities that do not depend on the replicate
+RtR      <- crossprod(R)
+R_sparse <- if (mean(R != 0) < 0.1) Matrix::Matrix(R, sparse = TRUE) else NULL
+
+## grid of (lambda, rho_adapt) used by this fit
+# (named *.fit so that the grids set in cGrOU_main.R are never modified)
+lambda_grid.fit    <- sort(unique(lambda_grid))
+rho_adapt_grid.fit <- sort(unique(rho_adapt_grid))
+
+if (fit_method != "mef" && adapt_weights == "none" && length(rho_adapt_grid.fit) > 1) {
+  cat("\n adapt_weights = 'none': rho_adapt has no effect, rho_adapt_grid is ignored. \n")
+  rho_adapt_grid.fit <- 1
 }
 
-if(n.obs.stima > ncol(y_sampled[[1]]))
-  cat("Number of observations too large.")
+grid <- expand.grid(lambda = lambda_grid.fit, rho_adapt = rho_adapt_grid.fit,
+                    KEEP.OUT.ATTRS = FALSE)
+G <- nrow(grid)
+
+## what is passed to cal_mef_admm() / cv_cal_mef() as `fit_adapt`
+fit_adapt_arg <- switch(adapt_weights,
+                        mef    = TRUE,                # first-stage fit computed from the data
+                        gamma0 = as.numeric(gamma0),  # true parameter (oracle)
+                        none   = FALSE)               # plain lasso
+
+## cross-validation folds
+if (fit_method == "cal_cv") {
+  cv_defaults <- if (n.obs.stima == 1000)  c(500, 100)   else
+                 if (n.obs.stima == 5000)  c(1000, 1000) else   # alternative: c(3000, 1000)
+                 if (n.obs.stima == 10000) c(5000, 1000) else
+                   c(floor(n.obs.stima / 2), floor(n.obs.stima / 10))
+  min_train <- if (is.null(cv_min_train)) cv_defaults[1] else cv_min_train
+  k_step    <- if (is.null(cv_k))         cv_defaults[2] else cv_k
+}
+
+## name of this fit (also used by cGrOU_plot.R)
+fit_tag <- grou_fit_tag(fit_method, adapt_weights, lambda_grid.fit, rho_adapt_grid.fit,
+                        sampling_freq = sampling_freq_on_sim, B = Bstima, n.obs = n.obs.stima)
+
+## helpers
+slim_fit <- function(fit) {
+  # drop the large per-iteration objects of a cal_mef_admm() fit
+  if (!save_full_fits)
+    fit[c("gamma.hist", "resids", "J", "lhs_eig_val", "Jk_eig_val")] <- NULL
+  fit
+}
+
+failed_fit <- function(e)
+  # placeholder with the same fields as a fit, so that one failure does not stop the MC run
+  list(gamma = rep(NA_real_, q), z = rep(NA_real_, d^2), niter = NA_integer_,
+       error = conditionMessage(e))
+
 
 # fit ---------------------------------------------------------------------
+# each block defines
+#   fit_fun(i)      : fit of replicate i
+#   extract_fun(fit): quantities that run_mc_fits() stacks across replicates
 
-if (!exists("Bstima"))
-  Bstima <- B
+## (a) cMEF ----------------------------------------------------------------
+# Constrained Martingale Estimating Functions, unpenalised
 
-## 1. cMEF -------------------------------------------------------------------
-# Constrained Martingale Estimating Functions
-#start_gamma = rep(0,q)
-
-#maxiter.cmef = 1000
-
-
-### *for* loop ----------------------------------------------------------------
-# fit.cmef = list()
-# gammahat.cmef = matrix(NA, ncol=Bstima, nrow=q)
-# kappahat.cmef = matrix(NA, ncol=Bstima, nrow=d^2)
-# 
-# for(i in 1:Bstima){
-#   cat("\n replicate:", i)
-# 
-#   tic()
-#   fit.cmef[[i]] = mef_gauss_newton(y_sampled[[i]][,1:n.obs.stima],
-#                                    R,
-#                                    Delta = sampled_interval,
-#                                    maxiter = maxiter.cmef)
-#   toc()
-#   gammahat.cmef[,i] = fit.cmef[[i]]$gamma
-#   kappahat.cmef[,i] = R %*% gammahat.cmef[,i]
-#   
-# }
 # 1 sim -- 3 nodes -- D50 -- 4000  obs -- 13 sec
 # 1 sim -- 3 nodes -- D50 -- 10000 obs -- 15 sec
 
@@ -92,436 +164,216 @@ if (!exists("Bstima"))
 
 # 1 sim -- 20 nodes -- D100  -- 1000 obs -- 60 sec
 
+if (fit_method == "mef") {
 
+  cat("\n Begin to fit the unpenalised cMEF estimator \n")
 
+  fit_fun <- function(i) {
+    Y_i <- y_sampled[[i]][, 1:n.obs.stima, drop = FALSE]
 
-### *parallel* ----------------------------------------------------------------
+    tryCatch(
+      mef_gauss_newton(Y_i, R, RtR = RtR, R_sparse = R_sparse,
+                       Delta = sampled_interval, maxiter = maxiter.mef),
+      error = failed_fit)
+  }
 
-# plan(multisession, workers = 8)
-# 
-# cmef_res <- run_mc_fits(
-#   fit_fun = function(i) {
-#     mef_gauss_newton(y_sampled[[i]][,1:n.obs.stima],
-#                      R,
-#                      Delta = sampled_interval,
-#                      maxiter = maxiter.cmef)
-#   },
-#   extract_fun = function(fit) {
-#     gamma <- fit$gamma
-#     list(gamma = gamma, kappa = R %*% gamma)
-#   },
-#   B = Bstima,
-#   parallel = TRUE
-# )
-# 
-# fit.cmef      <- cmef_res$fits
-# gammahat.cmef <- cmef_res$params$gamma      # q x Bstima
-# kappahat.cmef <- cmef_res$params$kappa      # d^2 x Bstima
-# time.cmef     <- cmef_res$time              # per-fit seconds
-# time.cmef_avg <- cmef_res$time_summary["mean"]
-# 
-# plan(sequential)
-# 
-# 
-# fit_to_save = here::here(out_path, paste0("D",1/sampling_freq_on_sim,"_rep", Bstima, "_cMEF_fit.RData"))
-# save(Bstima, sampled_interval, n.obs.stima, fit.cmef, gammahat.cmef, kappahat.cmef, time.cmef, time.cmef_avg,
-#      file = fit_to_save)
-# 
-
-
-
-## 2. CAL ----------------------------------------------------------------------
-# Constrained Adaptive LASSO
-
-rho_admm <- 1
-maxiter.cal <- 1000
- 
- 
-# no cv: fixed (lambda, rho_adapt, rho_admm) -------------------------------
-
-# if (!exists("lam_fixed")) lam_fixed = 0.01
-# 
-# if (!exists("rho_adapt_fixed")) rho_adapt_fixed = 1
-# 
-# if (!exists("fit_adapt_type")){
-#   # Compute adaptive weights
-#   fit_type = TRUE
-#   
-#   # Input true parameters as adaptive weights
-#   #fit_adapt = gamma0
-#   #fit_adapt_type = "gamma0"
-# }
-# 
-# 
-# fit_fun <- function(i) {
-#   Y_i <- y_sampled[[i]][,1:n.obs.stima]
-# 
-#   final_fit <- cal_mef_admm(Y_i, R, Delta = sampled_interval,
-#                             lambda = lam_fixed,
-#                             fit_adapt = fit_adapt, rho_adapt = rho_adapt_fixed,
-#                             rho = rho_admm,
-#                             damping = 0, maxiter = maxiter.cal,
-#                             verbose = TRUE)
-# 
-#   list(fit = final_fit)
-# }
-# 
-# 
-# extract_fun <- function(fit_obj) {
-#   list(gamma          = fit_obj$fit$gamma,
-#        z              = fit_obj$fit$z
-#   )
-# }
-# 
-# 
-# cat("\n Begin to fit the CAL estimator - no cross validation")
-# 
-# plan(multisession, workers = 10)
-# 
-# #progressr::handlers("progress")
-# #progressr::with_progress({
-# #p <- progressr::progressor(along = seq_along(1:Bstima))
-# res <- run_mc_fits(fit_fun, extract_fun,
-#                    B = Bstima,
-#                    parallel = FALSE,
-#                    checkpoint_file = (here::here(out_path, paste0("D",1/sampling_freq_on_sim,"_cal_cv_checkpoint.rds"))),
-#                    checkpoint_every = 10,
-#                    verbose = TRUE,
-#                    restart = TRUE
-# )
-# #})
-# plan(sequential)
-# 
-# 
-# cal_cv_summary <- list(
-#   fits              = res$fits,                  # list of length Bstima -- fit object for each replicate
-#   gammahat          = res$params$gamma,          # q x Bstima
-#   kappahat          = res$params$z,              # d^2 x Bstima
-#   time_avg          = res$time_summary["mean"],  # per-replicate average elapsed time
-#   times             = res$time,                  # per-replicate elapsed time (sec) covers CV + refit_best + refit_1se
-#   meta              = list(
-#     Bstima       = Bstima,
-#     lambda_fixed = lam_fixed,
-#     rho_adapt_fixed = rho_adapt_fixed,
-#     rho_admm    = rho_admm,
-#     date        = Sys.time(),
-#     session     = sessionInfo()                  # captures package versions
-#   )
-# )
-# 
-# saveRDS(cal_cv_summary,
-#         here::here(out_path, paste0("D", 1/sampling_freq_on_sim,"_rep",Bstima,
-#                                     "_CAL", ifelse(isTRUE(fit_adapt), "", paste0("_", fit_adapt_type)),
-#                                     "_fixed_lam",format_dec_for_filename(lam_fixed),
-#                                     "_rho",format_dec_for_filename(rho_adapt_fixed),".rds")))
-
-
-# ### cv over lambda ---------------------------------------------
-# rho_adapt <- 1
-# lambda_grid = 10^(seq(-3,3))
-# 
-# 
-# # cv_res <- list()
-# # best_lambdas <- numeric()
-# # lambdas_1se <- numeric()
-# # best_fits <- list()
-# # gammahat <- matrix(NA, nrow = q, ncol = Bstima)   
-# # z        <- matrix(NA, nrow = d^2, ncol = Bstima) 
-# # r_norm <- list()
-# # s_norm <- list()
-# # times <- numeric()
-# # 
-# # 
-# # # parallel
-# # plan(multisession, workers = 8)
-# # 
-# # #progressr::handlers("progress")
-# # 
-# # #progressr::with_progress({
-# # #p <- progressr::progressor(along = seq_along(1:Bstima))
-# # 
-# # 
-# # 
-# # results <- future_lapply(
-# #   seq_along(1:B),
-# #   function(b) {
-# #     
-# #     iter_t0 <- Sys.time()
-# #     
-# #     # cross-validation
-# #     cv_res[[b]] <- cv_lambda_cal_mef_admm(
-# #       y_sampled[[b]][,1:n.obs.stima], lambda_grid,
-# #       R, vec.r = NULL, sampled_interval,
-# #       rho = rho_admm,
-# #       weights = TRUE, weight_eps = 1e-6, rho_adapt = rho_adapt,
-# #       damping = 0, maxiter = maxiter.cal,
-# #       abstol = 1e-8, reltol = 1e-8,
-# #       min_train = 500, k = 100, step = NULL,
-# #       window = "expanding", gap = 0,
-# #       loss_fn = NULL, verbose = FALSE   # quiet -- run_mc_fits already prints "replicate: b"
-# #     )
-# #     
-# #     best_lambdas[b] <- cv_res[[b]]$best_lambda
-# #     lambdas_1se[b]  <- cv_res[[b]]$lambda_1se
-# #          
-# #     
-# #     # best fit on the whole sample 
-# #     best_fits[[b]] <- cal_mef_admm(
-# #       y_sampled[[b]][,1:n.obs.stima], R, vec.r = NULL, Delta = sampled_interval,
-# #       lambda = cv_res[[b]]$best_lambda,
-# #       rho = rho_admm,
-# #       weights = TRUE, weight_eps = 1e-6, rho_adapt = rho_adapt,
-# #       damping = 0, maxiter = maxiter.cal,
-# #       abstol = 1e-8, reltol = 1e-8
-# #     )
-# #     
-# #     gammahat[, b] <- best_fits[[b]]$gamma
-# #     z[, b]        <- best_fits[[b]]$z
-# #     r_norm[[b]]   <- best_fits[[b]]$r_norm
-# #     s_norm_l[[b]]   <- best_fits[[b]]$s_norm
-# #     
-# #     cat(sprintf("\n ==== replicate %.4g done ===== \n", b))
-# #     
-# #     iter_elapsed <- difftime(Sys.time(), iter_t0, units = "sec")
-# #     times[b] <- iter_elapsed
-# #     cat(sprintf("\n cv + fit finished: %.2f seconds ===\n",
-# #                 as.numeric(iter_elapsed)))
-# #     
-# #     list(cv_res = cv_res, best_lambdas = best_lambdas, lambdas_1se = lambdas_1se,
-# #          best_fits = best_fits, gammahat = gammahat, z = z, r_norm = r_norm, s_norm = s_norm,
-# #          times = times)
-# #   },
-# #   future.seed = TRUE
-# # )
-# # #})
-# # plan(sequential)
-# 
-# 
-# plan(multisession, workers = 8)
-# 
-# progressr::handlers("progress")
-# 
-# progressr::with_progress({
-# p <- progressr::progressor(along = seq_along(1:Bstima))
-# cal_cv_res <- run_mc_fits(
-#   fit_fun = function(b) {
-#     cv_res <- cv_lambda_cal_mef_admm(
-#       y_sampled[[b]][,1:n.obs.stima], lambda_grid,
-#       R, vec.r = NULL, sampled_interval,
-#       rho = rho_admm,
-#       weights = TRUE, weight_eps = 1e-6, rho_adapt = rho_adapt,
-#       damping = 0, maxiter = maxiter.cal,
-#       abstol = 1e-8, reltol = 1e-8,
-#       min_train = 1000, k = 500, step = NULL,
-#       window = "expanding", gap = 0,
-#       loss_fn = NULL, verbose = FALSE   # quiet -- run_mc_fits already prints "replicate: b"
-#     )
-#     
-#     fit_best_lam <- cal_mef_admm(
-#       y_sampled[[b]][,1:n.obs.stima], R, vec.r = NULL, Delta = sampled_interval,
-#       lambda = cv_res$best_lambda,
-#       rho = rho_admm,
-#       weights = TRUE, weight_eps = 1e-6, rho_adapt = rho_adapt,
-#       damping = 0, maxiter = maxiter.cal,
-#       abstol = 1e-8, reltol = 1e-8
-#       )
-#     
-#     if(cv_res$best_lambda == cv_res$lambda_1se)
-#       fit_lam_1se = fit_best_lam
-#     else
-#       fit_lam_1se <- cal_mef_admm(
-#         y_sampled[[b]][,1:n.obs.stima], R, vec.r = NULL, Delta = sampled_interval,
-#         lambda = cv_res$lambda_1se,
-#         rho = rho_admm,
-#         weights = TRUE, weight_eps = 1e-6, rho_adapt = rho_adapt,
-#         damping = 0, maxiter = maxiter.cal,
-#         abstol = 1e-8, reltol = 1e-8
-#       )
-#     
-#     list(cv = cv_res, fit_best_lam = fit_best_lam, fit_lam_1se = fit_lam_1se)
-#   },
-#   extract_fun = function(fit_obj) {
-#     list(
-#       best_lambda     = fit_obj$cv$best_lambda,
-#       lambda_1se      = fit_obj$cv$lambda_1se,
-#       gamma_best_lam  = fit_obj$fit_best_lam$gamma,
-#       z_best_lam      = fit_obj$fit_best_lam$z,
-#       gamma_lam_1se   = fit_obj$fit_lam_1se$gamma,
-#       z_lam_1se       = fit_obj$fit_lam_1se$z
-#     )
-#   },
-#   B = Bstima,
-#   parallel = TRUE,
-#   checkpoint_file = (here::here(out_path, "cal_cv_checkpoint.rds")),
-#   checkpoint_every = 5,
-#   verbose = TRUE,
-#   restart = TRUE
-# )
-# })
-# plan(sequential)
-# 
-# 
-# 
-# cal_cv_summary <- list(
-#   cv_results        = cal_cv_res$fits$cv,               # list of length Bstima
-#   best_lambda       = cal_cv_res$params$best_lambda,    # Bstima x 1 -- the minimum lambda selected per replicate
-#   lambda_1se        = cal_cv_res$params$lambda_1se,     # Bstima x 1 -- the 1se lambda selected per replicate
-#   fit_best_lam      = cal_cv_res$fits$fit_best_lam,
-#   gammahat_best_lam = cal_cv_res$params$gamma_best_lam, # q x Bstima
-#   z_best_lam        = cal_cv_res$params$z_best_lam,     # d^2 x Bstima
-#   fit_lam_1se       = cal_cv_res$fits$fit_lam_1se,
-#   gammahat_lam_1se  = cal_cv_res$params$gamma_lam_1se,  # q x Bstima
-#   z_lam_1se         = cal_cv_res$params$z_lam_1se,      # d^2 x Bstima
-#   time_avg          = cal_cv_res$time_summary["mean"],  # per-replicate average elapsed time
-#   times             = cal_cv_res$time,                  # per-replicate elapsed time (sec) covers CV + refit_best + refit_1se
-#   meta              = list(
-#     Bstima      = Bstima,
-#     lambda_grid = lambda_grid,
-#     date        = Sys.time(),
-#     session     = sessionInfo()   # captures package versions -- useful months later when you forget what you ran
-#   )
-# )
-# 
-# saveRDS(cal_cv_summary,
-#         here::here(out_path, paste0("D", 1/sampling_freq_on_sim,"_rep",Bstima,"_CAL_cv.rds")))
-# 
-
-
-
-## cv over (lambda, rho_adapt) ---------------------------------------------
-
-lambda_grid = 10^(seq(-1, 1, length.out = 5))
-# lambda_grid    = c(0.001, 0.005, 0.01, 0.05, 0.1)
-# lambda_grid    = seq(0.01, 0.05, length.out = 5)
-
-
-rho_adapt_grid = c(0.5, 1, 2)
-# rho_adapt_grid = c(2,4,10)
-
-if(n.obs.stima == 1000){
-  min_train = 500
-  k_step = 100
-} else if(n.obs.stima == 5000){
-  min_train = 1000
-  k_step = 1000
-
-  #min_train = 3000
-  #k_step = 1000
-} else if(n.obs.stima == 10000){
-  min_train = 5000
-  k_step = 1000
-}
-
-fit_fun <- function(i) {
-  Y_i <- y_sampled[[i]][,1:n.obs.stima]
-
-  cv_res <- cv_cal_mef(Y_i, R, lambda_grid, rho_adapt_grid,
-                       Delta = sampled_interval, fit_adapt = gamma0,
-                       rho = rho_admm,
-                       min_train = min_train, k = k_step, window = "expanding",
-                       damping = 0, maxiter = maxiter.cal,
-                       verbose = FALSE)
-
-  # refit on the WHOLE replicate's data at the CV-selected (lambda, rho_adapt)
-  final_fit <- cal_mef_admm(Y_i, R, Delta = sampled_interval,
-                            lambda = cv_res$best_lambda,
-                            fit_adapt = gamma0, rho_adapt = cv_res$best_rho_adapt,
-                            rho = rho_admm,
-                            damping = 0, maxiter = maxiter.cal)
-
-  list(cv = cv_res, fit = final_fit)
+  extract_fun <- function(fit) {
+    gamma <- as.numeric(fit$gamma)
+    list(gamma = gamma,
+         kappa = as.numeric(R %*% gamma),
+         niter = fit$niter)
+  }
 }
 
 
-extract_fun <- function(fit_obj) {
-  list(best_lambda    = fit_obj$cv$best_lambda,
-       best_rho_adapt = fit_obj$cv$best_rho_adapt,
-       gamma          = fit_obj$fit$gamma,
-       z              = fit_obj$fit$z
-  )
+## (b) CAL on a grid, full sample -------------------------------------------
+# Constrained (Adaptive) LASSO for every (lambda, rho_adapt) of the grid.
+# G = 1 is the fixed (lambda, rho_adapt) fit.
+
+if (fit_method == "cal_grid") {
+
+  cat(sprintf("\n Begin to fit the penalised estimator on the full sample - %d (lambda, rho_adapt) value%s, weights: %s \n",
+              G, if (G > 1) "s" else "", adapt_weights))
+
+  fit_fun <- function(i) {
+    Y_i <- y_sampled[[i]][, 1:n.obs.stima, drop = FALSE]
+
+    # the first-stage fit does not depend on (lambda, rho_adapt):
+    # compute it once per replicate and reuse it over the whole grid
+    fit_adapt_i <- fit_adapt_arg
+    gamma_first_stage <- NULL
+    if (isTRUE(fit_adapt_i)) {
+      gamma_first_stage <- tryCatch(
+        as.numeric(mef_gauss_newton(Y_i, R, RtR = RtR, R_sparse = R_sparse,
+                                    Delta = sampled_interval, maxiter = maxiter.mef)$gamma),
+        error = function(e) e)
+      if (inherits(gamma_first_stage, "error"))
+        return(list(fits = rep(list(failed_fit(gamma_first_stage)), G), gamma_first_stage = NULL))
+      fit_adapt_i <- gamma_first_stage
+    }
+
+    fits <- lapply(seq_len(G), function(g) {
+      tryCatch(
+        slim_fit(cal_mef_admm(Y_i, R, RtR = RtR, R_sparse = R_sparse, Delta = sampled_interval,
+                              lambda = grid$lambda[g],
+                              fit_adapt = fit_adapt_i, rho_adapt = grid$rho_adapt[g],
+                              rho = rho_admm,
+                              damping = 0, maxiter = maxiter.cal,
+                              abstol = abstol.cal, reltol = reltol.cal)),
+        error = failed_fit)
+    })
+
+    list(fits = fits, gamma_first_stage = gamma_first_stage)
+  }
+
+  extract_fun <- function(fit_obj) {
+    list(gamma = unlist(lapply(fit_obj$fits, function(f) as.numeric(f$gamma))),   # q * G
+         z     = unlist(lapply(fit_obj$fits, function(f) as.numeric(f$z))),       # d^2 * G
+         niter = vapply(fit_obj$fits, function(f) as.numeric(f$niter), numeric(1)) # G
+    )
+  }
 }
 
 
-cat("\n Begin to fit the CAL estimator - cross validation over (lambda, rho)")
+## (c) CAL, cv over (lambda, rho_adapt) --------------------------------------
+# Constrained (Adaptive) LASSO, hyperparameters selected by leave-k-out future CV.
+# A grid of length 1 is simply held fixed; if G = 1 there is nothing to select.
 
-handlers(global = TRUE)
-handlers("txtprogressbar")   # or "progress" for a nicer bar (needs the `progress` package),
+if (fit_method == "cal_cv") {
+
+  if (G > 1)
+    cat(sprintf("\n Begin to fit the penalised estimator - cross validation over %d lambda x %d rho_adapt (min_train = %d, k = %d, %s), weights: %s \n",
+                length(lambda_grid.fit), length(rho_adapt_grid.fit), min_train, k_step, cv_window, adapt_weights))
+  else
+    cat(sprintf("\n Begin to fit the penalised estimator - one (lambda, rho_adapt) only: cross validation skipped, weights: %s \n",
+                adapt_weights))
+
+  fit_fun <- function(i) {
+    Y_i <- y_sampled[[i]][, 1:n.obs.stima, drop = FALSE]
+
+    tryCatch({
+      if (G > 1) {
+        cv_res <- cv_cal_mef(Y_i, R, lambda_grid.fit, rho_adapt_grid.fit,
+                             Delta = sampled_interval, fit_adapt = fit_adapt_arg,
+                             rho = rho_admm,
+                             min_train = min_train, k = k_step, window = cv_window,
+                             damping = 0, maxiter = maxiter.cal,
+                             abstol = abstol.cal, reltol = reltol.cal,
+                             verbose = FALSE)
+      } else {
+        cv_res <- list(best_lambda = grid$lambda[1], best_rho_adapt = grid$rho_adapt[1],
+                       cv_skipped = TRUE)
+      }
+
+      # refit on the WHOLE replicate's data at the selected (lambda, rho_adapt)
+      final_fit <- cal_mef_admm(Y_i, R, RtR = RtR, R_sparse = R_sparse, Delta = sampled_interval,
+                                lambda = cv_res$best_lambda,
+                                fit_adapt = fit_adapt_arg, rho_adapt = cv_res$best_rho_adapt,
+                                rho = rho_admm,
+                                damping = 0, maxiter = maxiter.cal, maxiter.mef = maxiter.mef,
+                                abstol = abstol.cal, reltol = reltol.cal)
+
+      list(cv = cv_res, fit = slim_fit(final_fit))
+    },
+    error = function(e)
+      list(cv = list(best_lambda = NA_real_, best_rho_adapt = NA_real_), fit = failed_fit(e)))
+  }
+
+  extract_fun <- function(fit_obj) {
+    list(best_lambda    = fit_obj$cv$best_lambda,
+         best_rho_adapt = fit_obj$cv$best_rho_adapt,
+         gamma          = as.numeric(fit_obj$fit$gamma),
+         z              = as.numeric(fit_obj$fit$z),
+         niter          = as.numeric(fit_obj$fit$niter))
+  }
+}
+
+
+## run over the replicates ---------------------------------------------------
+
+try(progressr::handlers(global = TRUE), silent = TRUE)
+progressr::handlers("txtprogressbar")   # or "progress" for a nicer bar (needs the `progress` package),
 # or "rstudio" if you want it in RStudio's own progress UI
 
-plan(multisession, workers = 10)
+# workers are started once and reused by later calls of this script;
+# cGrOU_main.R releases them at the end with plan(sequential)
+if (parallel && !inherits(plan(), "multisession"))
+  plan(multisession, workers = n_workers)
 
-#progressr::handlers("progress")
-#progressr::with_progress({
-#p <- progressr::progressor(along = seq_along(1:Bstima))
 res <- run_mc_fits(fit_fun, extract_fun,
                    B = Bstima,
-                   parallel = TRUE,
-                   checkpoint_file = (here::here(out_path, paste0("D",1/sampling_freq_on_sim,"_cal_cv_checkpoint.rds"))),
-                   checkpoint_every = 10,
+                   parallel = parallel,
+                   checkpoint_file = file.path(out_path, paste0(fit_tag, "_checkpoint.rds")),
+                   checkpoint_every = checkpoint_every,
                    verbose = TRUE,
-                   restart = TRUE
+                   restart = restart_fit)
+
+n_failed <- sum(is.na(res$params$niter))
+if (n_failed > 0)
+  warning(n_failed, " fit(s) failed and were stored as NA -- see the `error` field in fit_res$fits.")
+
+
+# results -----------------------------------------------------------------
+
+meta <- list(
+  fit_method     = fit_method,
+  adapt_weights  = adapt_weights,
+  fit_tag        = fit_tag,
+  d              = d,
+  n.obs.stima    = n.obs.stima,
+  Bstima         = Bstima,
+  sampled_interval     = sampled_interval,
+  sampling_freq_on_sim = sampling_freq_on_sim,
+  maxiter.mef    = maxiter.mef,
+  date           = Sys.time(),
+  session        = sessionInfo()                  # captures package versions
 )
-#})
-#plan(sequential)
-#
-#
-cal_cv_summary <- list(
-  cv_fits           = res$fits,                  # list of length Bstima -- for each replicate, cv_res + fit
-  best_lambda       = res$params$best_lambda,    # Bstima x 1 -- the minimum lambda selected per replicate
-  best_rho_adapt    = res$params$best_rho_adapt, # Bstima x 1 -- the 1se lambda selected per replicate
-  gammahat          = res$params$gamma,          # q x Bstima
-  kappahat          = res$params$z,              # d^2 x Bstima
-  time_avg          = res$time_summary["mean"],  # per-replicate average elapsed time
-  times             = res$time,                  # per-replicate elapsed time (sec) covers CV + refit_best + refit_1se
-  meta              = list(
-    n.obs.stima = n.obs.stima,
-    Bstima      = Bstima,
-    lambda_grid = lambda_grid,
-    rho_adapt_grid = rho_adapt_grid,
-    rho_admm    = rho_admm,
-    maxiter.cal = maxiter.cal,
-    cv_min_train= min_train,
-    cv_k_step   = k_step,
-    date        = Sys.time(),
-    session     = sessionInfo()                  # captures package versions
-  )
+if (fit_method != "mef")
+  meta <- c(meta, list(lambda_grid = lambda_grid.fit, rho_adapt_grid = rho_adapt_grid.fit,
+                       rho_admm = rho_admm, maxiter.cal = maxiter.cal,
+                       abstol.cal = abstol.cal, reltol.cal = reltol.cal))
+if (fit_method == "cal_cv")
+  meta <- c(meta, list(cv_min_train = min_train, cv_k_step = k_step, cv_window = cv_window))
+
+fit_res <- list(
+  fits      = res$fits,                  # list of length Bstima -- fit object(s) of each replicate
+  time_avg  = res$time_summary["mean"],  # per-replicate average elapsed time (sec)
+  times     = res$time,                  # per-replicate elapsed time (sec)
+  meta      = meta
 )
 
- 
+if (fit_method == "mef") {
+  fit_res$gammahat <- res$params$gamma           # q   x Bstima
+  fit_res$kappahat <- res$params$kappa           # d^2 x Bstima
+  fit_res$niter    <- as.numeric(res$params$niter)
+}
+
+if (fit_method == "cal_grid") {
+  # run_mc_fits() stacks the grid inside each column: reshape to [ . x Bstima x G ],
+  # the layout expected by box_gammahat_lambda()
+  fit_res$grid     <- grid                                                       # G x 2
+  fit_res$gammahat <- aperm(array(res$params$gamma, dim = c(q,   G, Bstima)), c(1, 3, 2))
+  fit_res$kappahat <- aperm(array(res$params$z,     dim = c(d^2, G, Bstima)), c(1, 3, 2))
+  fit_res$niter    <- t(matrix(res$params$niter, nrow = G, ncol = Bstima))       # Bstima x G
+}
+
+if (fit_method == "cal_cv") {
+  fit_res$grid           <- grid
+  fit_res$best_lambda    <- as.numeric(res$params$best_lambda)     # Bstima -- selected lambda per replicate
+  fit_res$best_rho_adapt <- as.numeric(res$params$best_rho_adapt)  # Bstima -- selected rho_adapt per replicate
+  fit_res$gammahat       <- res$params$gamma                       # q   x Bstima
+  fit_res$kappahat       <- res$params$z                           # d^2 x Bstima
+  fit_res$niter          <- as.numeric(res$params$niter)
+}
+
+saveRDS(fit_res, file.path(out_path, paste0(fit_tag, ".rds")))
+cat("\n Fit saved in: ", file.path(out_path, paste0(fit_tag, ".rds")), "\n")
+
 # ## to recover from checkpoint
-# cal_cv_summary <- list(
-#   cv_fits           = lapply(res, function(r) list(cv = r$fit$cv, fit = r$fit$fit)),# list of length Bstima -- for each replicate, cv_res + fit
-#   best_lambda       = sapply(res, function(x) x$fit$cv$best_lambda),                # Bstima x 1 -- the minimum lambda selected per replicate
-#   best_rho_adapt    = sapply(res, function(x) x$fit$cv$best_rho_adapt),             # Bstima x 1 -- the 1se lambda selected per replicate
-#   gammahat          = sapply(res, function(r) r$params$gamma),                      # q x Bstima
-#   kappahat          = sapply(res, function(r) r$params$z),                          # d^2 x Bstima
-#   times             = sapply(res, function(r) r$time),                              # per-replicate elapsed time (sec) covers CV + refit_best + refit_1se
-#   time_avg          = mean(sapply(res, function(r) r$time)),                                                  # per-replicate average elapsed time
-#   meta              = list(
-#     n.obs.stima = n.obs.stima,
-#     Bstima      = Bstima,
-#     lambda_grid = lambda_grid,
-#     rho_adapt_grid = rho_adapt_grid,
-#     rho_admm    = rho_admm,
-#     maxiter.cal = maxiter.cal,
-#     date        = Sys.time(),
-#     session     = sessionInfo()                  # captures package versions
-#   )
-# )
-
-fit_type = paste0("D", 1/sampling_freq_on_sim,
-                  "_rep", Bstima,
-                  "_CAL_cv_gamma0_lam",format_dec_for_filename(min(lambda_grid)),
-                  "_lam",format_dec_for_filename(max(lambda_grid)),
-                  "_rho",format_dec_for_filename(min(rho_adapt_grid)),
-                  "_rho",format_dec_for_filename(max(rho_adapt_grid)),
-                  "_nobs",format_dec_for_filename(n.obs.stima))
+# ckpt <- readRDS(file.path(out_path, paste0(fit_tag, "_checkpoint.rds")))$results
+# gammahat <- sapply(ckpt, function(r) r$params$gamma)   # q x (replicates done so far)
 
 
-saveRDS(cal_cv_summary,
-        here::here(out_path, paste0(fit_type, ".rds")))
-
-
-script_elapsed <- difftime(Sys.time(), script_t0, units = "min")
-cat(sprintf("\n=== cGrOU_mc_fit finished: %.2f minutes ===\n",
+script_elapsed <- difftime(Sys.time(), script_t0, units = "mins")
+cat(sprintf("\n=== cGrOU_fit finished: %.2f minutes ===\n",
             as.numeric(script_elapsed)))

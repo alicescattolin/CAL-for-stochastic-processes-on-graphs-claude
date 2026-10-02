@@ -1,134 +1,260 @@
+# summary tables and plots of constrained GrOU fits --- Monte Carlo replicates
+#
+# Reads <out_path>/<fit_tag>.rds written by cGrOU_fit.R and works for the three
+# fit methods ("mef", "cal_grid", "cal_cv"). Writes
+#   <out_path>/<fit_tag>_summary.csv          one row per fit configuration
+#   <out_path>/<fit_tag>_selected.csv         "cal_cv": selected (lambda, rho_adapt)
+#   <out_path>/plots/<fit_tag>_*.pdf
+
 library(here)
-library(tidygraph)
-library(ggraph)
+library(ggplot2)
+#library(tidygraph)   # only for the (commented) network plots at the end
+#library(ggraph)
 
 source(here::here("functions/GrOU_functions_reorganized.R"))
 source(here::here("functions/GrOU_plots.R"))
-source(here::here("functions/GVAR_functions.R"))  # for mat_to_par
+source(here::here("functions/GVAR_functions.R"))  # for mat_to_par, pmat2_zeroes
 
 # setting -----------------------------------------------------------------
 
-if (!exists("Tsec")) Tsec = 100
-if (!exists("d"))    d = 20
+if (!exists("Tsec")) Tsec <- 100
+if (!exists("d"))    d <- 20
 
 ## outputs path
 if (!exists("out_path"))
-  out_path = here::here(paste0("simulation_studies/GrOU/W",d,"/Tsec", Tsec))
+  out_path <- here::here("results", "GrOU", paste0("W", d), paste0("Tsec", Tsec))
 
+## load setting info: Tsec, delta, nT, W, d, theta0, Q, R, gamma0, q, sigmaeps
+load(file.path(out_path, "setting_info.RData"))
 
-## load setting info
-if (!exists("R"))
-  load(here::here(out_path, "setting_info.RData"))
-
-## load sample
+## load sample info
 if (!exists("sampling_freq_on_sim")) sampling_freq_on_sim <- 1/1000
-sampling_info    <- readRDS(here::here(out_path, paste0("D",1/sampling_freq_on_sim,"_sampling_info.rds")))
+D_tag <- paste0("D", round(1 / sampling_freq_on_sim))
+sampling_info    <- readRDS(file.path(out_path, paste0(D_tag, "_sampling_info.rds")))
 sampled_interval <- sampling_info$sampled_interval
 n.obs            <- sampling_info$n.obs
 
+## which fit: same settings (and same defaults) as cGrOU_fit.R
+if (!exists("fit_method"))     fit_method     <- "cal_cv"
+if (!exists("adapt_weights"))  adapt_weights  <- "mef"
+if (!exists("lambda_grid"))    lambda_grid    <- 10^(seq(-1, 1, length.out = 5))
+if (!exists("rho_adapt_grid")) rho_adapt_grid <- c(0.5, 1, 2)
+if (!exists("Bstima"))         Bstima         <- sampling_info$B
+if (!exists("n.obs.stima"))    n.obs.stima    <- n.obs
+
+if (!exists("plots_per_grid_point")) plots_per_grid_point <- TRUE
+
+fit_tag <- grou_fit_tag(fit_method, adapt_weights,
+                        sort(unique(lambda_grid)),
+                        if (adapt_weights == "none") 1 else sort(unique(rho_adapt_grid)),
+                        sampling_freq = sampling_freq_on_sim, B = Bstima, n.obs = n.obs.stima)
+
 ## load fit
-if (!exists("lam_fixed")) lam_fixed = 1
+fit_res <- readRDS(file.path(out_path, paste0(fit_tag, ".rds")))
+meta    <- fit_res$meta
 
-if (!exists("rho_adapt_fixed")) rho_adapt_fixed = 1
+plots_path <- file.path(out_path, "plots")
+dir.create(plots_path, recursive = TRUE, showWarnings = FALSE)
 
-if (!exists("Bstima")) Bstima = 10
-
-fit_type = paste0("D", 1/sampling_freq_on_sim,
-                  "_rep", Bstima,
-                  "_CAL_gamma0_fixed_lam",format_dec_for_filename(lam_fixed), "_rho",format_dec_for_filename(rho_adapt_fixed))
-
-results = readRDS(here::here(out_path, paste0(fit_type,".rds")))
-results = cal_cv_summary
-
-n.obs.stima = 1000
-
-#fit = readRDS(here::here(out_path, "cal_cv_checkpoint.rds"))
-#B = fit$B
-#fit = fit$results
-
-# one fit ----------------------------------------------------
-
-gammahat = results$gammahat            # [ q x B ]   matrix
-kappahat = results$kappahat            # [ d^2 x B ] matrix
-
-## results summary -------------------------------------------------------
-summ = grou_summary(gammahat, gamma0, kappahat, Q, theta0, R, nT = n.obs.stima)
+cat("\n ================ results: ", fit_tag, " ================\n")
 
 
-## boxplot gammahat -------------------------------------------------------
+# common layout -------------------------------------------------------------
+# estimates as arrays [ . x Bstima x G ], G = number of fit configurations:
+#   "mef", "cal_cv" : G = 1
+#   "cal_grid"      : G = number of (lambda, rho_adapt) values
 
-box_gammhat_obj = box_gammahat(t(gammahat), gamma0, sampling_freq_on_sim, n.obs.stima,
-                               title = "Boxplot gammahat")
+gammahat_arr <- fit_res$gammahat
+kappahat_arr <- fit_res$kappahat
+if (length(dim(gammahat_arr)) == 2) {
+  dim(gammahat_arr) <- c(dim(gammahat_arr), 1)
+  dim(kappahat_arr) <- c(dim(kappahat_arr), 1)
+}
+G <- dim(gammahat_arr)[3]
 
-# print(box_gammhat_obj)
+niter_mat <- matrix(fit_res$niter, nrow = Bstima)          # Bstima x G
 
-ggsave(here(out_path, paste0(fit_type,"_boxplot_gammahat.pdf")), plot = box_gammhat_obj, width = 12, height = 6)
+if (fit_method == "cal_grid") {
+  grid <- fit_res$grid
+} else {
+  grid <- data.frame(lambda = NA_real_, rho_adapt = NA_real_)
+}
+if (adapt_weights == "none") grid$rho_adapt <- NA_real_    # plain lasso: no rho_adapt
+
+## labels of the fit configurations (titles, file names, x axis)
+point_label <- function(g, sep = ", ") {
+  lab <- c(if (!is.na(grid$lambda[g]))    paste0("lambda = ", signif(grid$lambda[g], 4)),
+           if (!is.na(grid$rho_adapt[g])) paste0("rho_adapt = ", signif(grid$rho_adapt[g], 4)))
+  paste(lab, collapse = sep)
+}
+point_tag <- function(g) {
+  if (G == 1) return("")
+  paste0("_lam", format_dec_for_filename(grid$lambda[g]),
+         if (!is.na(grid$rho_adapt[g])) paste0("_rho", format_dec_for_filename(grid$rho_adapt[g])))
+}
+method_label <- switch(fit_method,
+                       mef      = "cMEF",
+                       cal_grid = ,
+                       cal_cv   = switch(adapt_weights, mef = "CAL", gamma0 = "CAL (oracle weights)",
+                                         none = "constrained lasso"))
+if (fit_method == "cal_cv") method_label <- paste(method_label, "- CV")
 
 
+# one fit configuration at a time ---------------------------------------------
 
+summary_rows <- vector("list", G)
+theta_arr    <- array(NA_real_, dim = c(2, Bstima, G),
+                      dimnames = list(c("network", "momentum"), NULL, NULL))
 
-## boxplot kappahat -------------------------------------------------------
-# box_kappahat_obj = box_gammahat(t(kappahat), c(Q), sampling_freq_on_sim, n.obs.stima,
-#                                 title = "Boxplot kappahat")
-# print(box_kappahat_obj)
-# 
-# ggsave(here(out_path, paste0(fit_type,"_boxplot_kappahat.pdf")), plot = box_kappahat_obj, width = 12, height = 6)
+for (g in seq_len(G)) {
 
+  gammahat <- matrix(gammahat_arr[, , g], ncol = Bstima)      # [ q x B ]   matrix
+  kappahat <- matrix(kappahat_arr[, , g], ncol = Bstima)      # [ d^2 x B ] matrix
 
-## boxplots theta ----------------------------------------------------------
+  # replicates whose fit failed are stored as NA by cGrOU_fit.R
+  ok <- colSums(is.na(gammahat)) == 0 & colSums(is.na(kappahat)) == 0
+  if (!any(ok)) {
+    warning("no valid fit for ", point_label(g), " -- skipped")
+    next
+  }
+  gammahat <- gammahat[, ok, drop = FALSE]
+  kappahat <- kappahat[, ok, drop = FALSE]
+  B_ok     <- sum(ok)
 
-params = list()
-theta_df = matrix(NA, nrow = ncol(kappahat), ncol = 2)
-colnames(theta_df) = c("network", "momentum")
+  main_g <- paste0(method_label, if (nzchar(point_label(g))) paste0(" - ", point_label(g)))
+  cat("\n ---------------- ", main_g, " ----------------")
 
-for(i in (1:ncol(kappahat))){
-  params[[i]] = mat_to_par(matrix(kappahat[,i], ncol=d))
-  theta_df[i,1] = params[[i]]$theta1
-  theta_df[i,2] = params[[i]]$theta2
+  ## results summary -------------------------------------------------------
+  summ <- grou_summary(gammahat, gamma0, kappahat, Q, theta0, R, nT = n.obs.stima)
+
+  theta_df <- summ$theta_df
+  colnames(theta_df) <- c("network", "momentum")
+  theta_arr[, ok, g] <- t(theta_df)
+
+  ## support recovery -------------------------------------------------------
+  supp <- support_recovery_rates(c(Q), kappahat)
+
+  ## ADMM checks: n.iter ------------------------------------------------------
+  niter_g <- niter_mat[ok, g]
+
+  summary_rows[[g]] <- data.frame(
+    fit_method    = fit_method,
+    adapt_weights = if (fit_method == "mef") NA_character_ else adapt_weights,
+    n.obs         = n.obs.stima,
+    lambda        = grid$lambda[g],
+    rho_adapt     = grid$rho_adapt[g],
+    n.rep         = B_ok,
+    t(summ$bias_mse),                                  # bias/mse theta1 (network), theta2 (momentum), mean.mse.gamma
+    mean.mse.kappa        = mean(colSums((kappahat - c(Q))^2)),
+    prop.support.kept     = supp$mean_prop_support_included,  # avg share of true non-zeros estimated non-zero
+    prop.zeros.found      = supp$mean_prop_zero_included,     # avg share of true zeros estimated zero
+    prop.rep.support.kept = supp$prop_is_support_included,    # share of replicates keeping ALL true non-zeros
+    prop.rep.zeros.found  = supp$prop_is_zero_included,       # share of replicates finding ALL true zeros
+    mean.niter            = mean(niter_g),
+    prop.maxiter          = if (fit_method == "mef") mean(niter_g >= meta$maxiter.mef)
+                            else mean(niter_g >= meta$maxiter.cal),  # share of fits stopped by maxiter
+    row.names = NULL
+  )
+
+  if (G > 1 && !plots_per_grid_point) next
+
+  ## boxplot gammahat -------------------------------------------------------
+  gammahat_t <- t(gammahat)
+  colnames(gammahat_t) <- paste0("V", seq_len(q))
+  box_gammhat_obj <- box_gammahat(gammahat_t, gamma0, sampled_interval, n.obs.stima,
+                                  title = paste0("Boxplot gammahat - ", main_g))
+  # print(box_gammhat_obj)
+  ggsave(file.path(plots_path, paste0(fit_tag, point_tag(g), "_boxplot_gammahat.pdf")),
+         plot = box_gammhat_obj, width = 12, height = 6)
+
+  ## boxplot kappahat -------------------------------------------------------
+  # box_kappahat_obj = box_gammahat(t(kappahat), c(Q), sampled_interval, n.obs.stima,
+  #                                 title = "Boxplot kappahat")
+  # print(box_kappahat_obj)
+  #
+  # ggsave(file.path(plots_path, paste0(fit_tag, point_tag(g), "_boxplot_kappahat.pdf")), plot = box_kappahat_obj, width = 12, height = 6)
+
+  ## boxplots theta ----------------------------------------------------------
+  # option 1 -- one plot per parameter
+  # box_thetahat(theta_df, theta0, sigmaeps, sampled_interval, n.obs.stima,
+  #              ylim_ = list(range(theta_df[,1]), range(theta_df[,2])) )
+
+  # option 2 -- all parameters in one plot, consistent with gammahat e kappahat
+  box_thetahat_obj <- box_gammahat(theta_df, theta0, sampled_interval, n.obs.stima,
+                                   title = paste0("Boxplot thetahat - ", main_g))
+  # print(box_thetahat_obj)
+  ggsave(file.path(plots_path, paste0(fit_tag, point_tag(g), "_boxplot_thetahat.pdf")),
+         plot = box_thetahat_obj, width = 12, height = 6)
+
+  ## zeroes ------------------------------------------------------------------
+  Qhat <- sapply(1:B_ok, function(i) matrix(kappahat[, i], nrow = d), simplify = "array")
+  diamont_zeroes <- pmat2_zeroes(Qhat, mat0 = Q, main = paste0("Proportion of zeroes - ", main_g))
+  # diamont_zeroes
+  ggsave(file.path(plots_path, paste0(fit_tag, point_tag(g), "_diamont_zeroes.pdf")),
+         plot = diamont_zeroes, width = 12, height = 12)
 }
 
-# option 1 -- one plot per parameter
-# box_thetahat(theta_df, theta0, sigmaeps, sampling_freq_on_sim, n.obs.stima,
-#              ylim_ = list(range(theta_df[,1]), range(theta_df[,2])) )
 
-#option 2 -- all parameters in one plot, consistent with gammahat e kappahat
-box_thetahat_obj = box_gammahat(theta_df, theta0, sampling_freq_on_sim, n.obs.stima,
-                                title = "Boxplot thetahat")
-# print(box_thetahat_obj)
+# summary table -----------------------------------------------------------
 
-ggsave(here(out_path, paste0(fit_type, "_boxplot_thetahat.pdf")), plot = box_thetahat_obj, width = 12, height = 6)
+summary_tab <- do.call(rbind, summary_rows)
 
+cat("\n\n ---------------- summary ----------------\n")
+print(summary_tab, digits = 4, row.names = FALSE)
 
-
-## zeroes ------------------------------------------------------------------
-Qhat = sapply(1:Bstima, function(i) matrix(kappahat[,i], nrow = d), simplify = "array")
-diamont_zeroes = pmat2_zeroes(Qhat, mat0 = Q, main = "Proportion of zeroes")
-
-# diamont_zeroes
-
-ggsave(here(out_path, paste0(fit_type, "_diamont_zeroes.pdf")), plot = diamont_zeroes, width = 12, height = 12)
-
-
-## support recovery ---------------------------------------------------
-support_recovery_rates(c(Q), kappahat)
-
-
-## best lambda and rho ---------------------------------------------------
-# table(results$best_lambda)
-# table(results$best_rho_adapt)
-
-## ADMM checks ---------------------------------------------------
-
-### residuals ---------------------------------------------------
-
-
-### n.iter ---------------------------------------------------
-#cat("\n Average number of iterations: ", sapply(results$fits, function(x) x$fit$niter) %>% mean())
-cat("\n Average number of iterations: ", sapply(results$cv_fits, function(x) x$fit$niter) %>% mean())
+write.csv(summary_tab, file.path(out_path, paste0(fit_tag, "_summary.csv")), row.names = FALSE)
 
 ### avg time ---------------------------------------------------
-cat("\n Average elapsed time: ", results$time_avg)
+cat("\n Average elapsed time per replicate (sec): ", round(fit_res$time_avg, 2),
+    if (fit_method == "cal_grid" && G > 1) paste0(" (whole grid, ", G, " fits)"),
+    if (fit_method == "cal_cv") " (CV + final fit)", "\n")
 
+n_failed <- sum(is.na(niter_mat))
+if (n_failed > 0) cat("\n Failed fits (stored as NA): ", n_failed, "\n")
+
+
+# selected lambda and rho ("cal_cv") ------------------------------------------
+
+if (fit_method == "cal_cv") {
+  selected <- list(lambda = fit_res$best_lambda)
+  if (adapt_weights != "none") selected$rho_adapt <- fit_res$best_rho_adapt
+  selected_tab <- as.data.frame(table(selected), responseName = "n.rep", stringsAsFactors = FALSE)
+  selected_tab <- selected_tab[selected_tab$n.rep > 0, ]
+  cat("\n Selected (lambda, rho_adapt) across replicates:\n")
+  print(selected_tab, row.names = FALSE)
+  write.csv(selected_tab, file.path(out_path, paste0(fit_tag, "_selected.csv")), row.names = FALSE)
+}
+
+
+# boxplots to compare the fit configurations ("cal_grid", G > 1) ----------------
+
+if (G > 1) {
+
+  grid_labels <- vapply(seq_len(G), point_label, character(1), sep = "\n")
+
+  ## boxplots theta ----------------------------------------------------------
+  obj_box_thetahat_grid <-
+    box_gammahat_lambda(theta_arr, theta0, lambda_values = grid_labels,
+                        sampled_interval = sampled_interval, n.obs = n.obs.stima,
+                        title = paste0("Effects across the grid - ", method_label)) +
+    xlab(NULL)
+  # print(obj_box_thetahat_grid)
+  ggsave(file.path(plots_path, paste0(fit_tag, "_grid_boxplot_thetahat.pdf")),
+         plot = obj_box_thetahat_grid, width = max(8, 1.2 * G), height = 6)
+
+  ## boxplots gammahat -------------------------------------------------------
+  # one facet per component of gamma: only readable for small q
+  if (q <= 30) {
+    obj_box_gammahat_grid <-
+      box_gammahat_lambda(gammahat_arr, gamma0, lambda_values = grid_labels,
+                          sampled_interval = sampled_interval, n.obs = n.obs.stima,
+                          title = paste0("Gamma-hat across the grid - ", method_label)) +
+      xlab(NULL)
+    # print(obj_box_gammahat_grid)
+    ggsave(file.path(plots_path, paste0(fit_tag, "_grid_boxplot_gammahat.pdf")),
+           plot = obj_box_gammahat_grid, width = 16, height = 12)
+  }
+}
 
 
 
@@ -308,70 +434,4 @@ cat("\n Average elapsed time: ", results$time_avg)
 # )
 # 
 # 
-# 
-# # boxplots to compare multiple fits ---------------------------------------
-# ## e.g. different estimation methods or different values of hyperparameters
-# 
-# 
-# ## boxplots gammahat -------------------------------------------------------
-# obj_box_gammahat_lambda = 
-#   box_gammahat_lambda(gammahat.cal.lams, gamma0, lambda_values = lambda_seq,
-#                     sampled_interval = sampled_interval, n.obs = n.obs,
-#                     title = "Gamma-hat across lambda")
-# 
-# print(obj_box_gammahat_lambda)
-# 
-# ggsave(here(out_plots_path, "D1000_CAL_lams_boxplot_gammahat.pdf"), plot = obj_box_gammahat_lambda, width = 12, height = 6)
-# 
-# 
-# ## boxplots kappahat -------------------------------------------------------
-# gammahat.cal.lams.reshape      <- gammahat.cal.lams
-# dim(gammahat.cal.lams.reshape) <- c(q, rep * length(lambda_seq))
-# 
-# kappahat <- R %*% gammahat.cal.lams.reshape              # d^2 x (rep*n.lam)
-# kappahat <- array(kappahat, dim = c(n^2, rep, length(lambda_seq)))
-# 
-# obj_box_kappahat_lambda = 
-#   box_gammahat_lambda(kappahat, c(Q), lambda_values = lambda_seq,
-#                     sampled_interval = sampled_interval, n.obs = n.obs,
-#                     title = "Kappa-hat across lambda")
-# print(obj_box_kappahat_lambda)
-# 
-# ggsave(here(out_plots_path, "D1000_CAL_lams_boxplot_kappahat.pdf"), plot = obj_box_kappahat_lambda, width = 12, height = 6)
-# 
-# 
-# 
-# ## boxplots theta ----------------------------------------------------------
-# 
-# params = list()
-# theta_df = array(NA, dim = c(2, rep, length(lambda_seq) ))
-# 
-# effects_df <- array(NA_real_, dim = c(2, rep, length(lambda_seq)))
-# W_hats     <- array(NA_real_, dim = c(n^2, rep, length(lambda_seq)))
-# 
-# for (i in 1:length(lambda_seq)) {
-#   for (r in 1:rep) {
-#     mat <- matrix(kappahat[, r, i], nrow = n, ncol = n)
-#     res <- mat_to_par(mat)
-#     
-#     effects_df[1, r, i] <- res$theta1    # momentum effect
-#     effects_df[2, r, i] <- res$theta2    # network effect
-#     W_hats[, r, i]      <- as.vector(res$Wbar)
-#   }
-# }
-# 
-# obj_box_thetahat_lambda = 
-#   box_gammahat_lambda(effects_df, theta0, lambda_values = lambda_seq,
-#                     sampled_interval = sampled_interval, n.obs = n.obs,
-#                     title = "Effects across lambda")
-# print(obj_box_thetahat_lambda)
-# ggsave(here(out_plots_path, "D1000_CAL_lams_boxplot_thetahat.pdf"), plot = obj_box_thetahat_lambda, width = 12, height = 6)
-# 
-# 
-# ## zeroes ------------------------------------------------------------------
-# for( l in 1:length(lambda_seq)){
-#   
-#   Qhat = sapply(1:rep, function(i) matrix(z.cal.lams[,i,l], nrow = n), simplify = "array")
-#   pmat2_zeroes(Qhat, mat0 = Q, main = paste0("\n constrained LASSO - lambda = ", lambda_seq[l]))
-# }
-# 
+#
