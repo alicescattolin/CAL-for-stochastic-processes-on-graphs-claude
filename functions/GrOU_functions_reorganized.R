@@ -20,6 +20,40 @@ format_dec_for_filename <- function(x, digits = 4) {
   gsub("\\.", "p", s)                          # "." -> "p"
 }
 
+grou_fit_tag <- function(method, adapt_weights = "mef",
+                         lambda_grid = NULL, rho_adapt_grid = NULL,
+                         sampling_freq, B, n.obs) {
+  # File-name tag of one fit configuration of the MC study. Shared by cGrOU_fit.R (which saves
+  # <tag>.rds) and cGrOU_plot.R (which loads it), so the two can never disagree on the name.
+  #
+  #   *method*         : "mef", "cal_grid" or "cal_cv"
+  #   *adapt_weights*  : "mef", "gamma0" or "none" (ignored when method == "mef")
+  #   *lambda_grid*, *rho_adapt_grid* : grids; only their range enters the tag
+  #   *sampling_freq*  : sampling frequency on the simulation grid (e.g. 1/1000)
+  #   *B*              : number of replicates fitted
+  #   *n.obs*          : number of observations used in each fit
+  #
+  # e.g. "D1000_rep10_nobs5000_CALcv_wMEF_lam0p1-10_rho0p5-2"
+
+  rng <- function(x) {
+    x <- range(x)
+    if (x[1] == x[2]) format_dec_for_filename(x[1])
+    else paste0(format_dec_for_filename(x[1]), "-", format_dec_for_filename(x[2]))
+  }
+
+  base <- paste0("D", round(1 / sampling_freq), "_rep", B, "_nobs", n.obs)
+  if (method == "mef") return(paste0(base, "_MEF"))
+
+  m <- switch(method, cal_grid = "CALgrid", cal_cv = "CALcv",
+              stop("unknown method: ", method))
+  w <- switch(adapt_weights, mef = "wMEF", gamma0 = "wGamma0", none = "lasso",
+              stop("unknown adapt_weights: ", adapt_weights))
+
+  tag <- paste0(base, "_", m, "_", w, "_lam", rng(lambda_grid))
+  if (adapt_weights != "none") tag <- paste0(tag, "_rho", rng(rho_adapt_grid))
+  tag
+}
+
 
 # ---- 0. MODEL DEFINITION ----------------------------------------------
 
@@ -754,13 +788,15 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
         cat("\n Adaptive weights have been computed from a given estimator. \n")
     }
   } else{
+    # FIXED: `weights` was undefined here, so fit_adapt = FALSE (plain lasso) failed in the z-update
+    weights <- rep(1, d^2)
     w_diag = diag(d^2)
   }
   
   
   
   # INITIALIZE
-  gamma       <- if (exists("gamma_adapt")) gamma_adapt else rep(0, q)
+  gamma       <- if (exists("gamma_adapt", inherits = FALSE)) gamma_adapt else rep(0, q)   # FIXED: inherits = FALSE, so a global `gamma_adapt` is never picked up
   gamma.hist  <- matrix(NA, nrow = q, ncol = maxiter)
   resids      <- matrix(NA, nrow = q, ncol = maxiter)
   z           <- rep(0, d^2)
@@ -1153,7 +1189,7 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
   
   extra_args <- list(...)   # forwarded to cal_mef_admm() on every job
   
-  if (isFALSE(fit_adapt))
+  if (isFALSE(fit_adapt) && length(rho_adapt_grid) > 1)
     warning("fit_adapt is FALSE -- rho_adapt has no effect on cal_mef_admm() in that case, ",
             "so every rho_adapt in rho_adapt_grid will give identical results for a given lambda.")
   

@@ -7,6 +7,15 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-02
 
+### 2. Fix plain-lasso fit in `cal_mef_admm`, add `grou_fit_tag()`
+
+File: `functions/GrOU_functions_reorganized.R`
+
+- **`cal_mef_admm`, `fit_adapt = FALSE`**: failed with `non-numeric argument to binary operator`, because `weights` was only defined in the adaptive branches. Now set to unit weights, so the plain constrained lasso runs.
+- **`cal_mef_admm`, initial value**: `exists("gamma_adapt")` → `exists("gamma_adapt", inherits = FALSE)`, so a variable called `gamma_adapt` in the global environment can no longer be picked up by mistake.
+- **`cv_cal_mef`**: the warning "fit_adapt is FALSE, every rho_adapt gives identical results" is now raised only when `rho_adapt_grid` has more than one value.
+- **New `grou_fit_tag()`**: builds the file name of a fit configuration (e.g. `D1000_rep10_nobs5000_CALcv_wMEF_lam0p1-10_rho0p5-2`). Used by both the fit and the plot script, so they always agree.
+
 ### 1. Reorganise repository for git
 
 **What changed**
