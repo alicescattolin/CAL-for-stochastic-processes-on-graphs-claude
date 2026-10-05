@@ -7,6 +7,36 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-05
 
+### 10. Simulation directly at the sampling interval (`sim_method = "sampled"`); unpenalised fits at `Delta = 0.1` and `Delta = 1`
+
+Files: `functions/GrOU_functions_reorganized.R` (new `c_grou_sim_sampled()`), `simulation_scripts/GrOU/cGrOU_sim.R`, `cGrOU_main.R`
+
+**Why.** To have 10000 observations at `Delta = 1` the process must run for `Tsec = 10000`. On the fine grid (`delta = 1e-4`) that is `nT = 1e8` points per path, 16 GB per replicate, which the existing simulator cannot hold in memory.
+
+**`c_grou_sim_sampled()`** simulates only the sampled points and has exactly the same distribution as the fine-grid simulator followed by sampling (Gaussian innovations):
+
+- the fine scheme is `y_t = phi y_{t-1} + sqrt(delta) e_t` with `phi = expm(-delta Q)`;
+- over `step` fine steps it is a Gaussian AR(1) with coefficient `Phi = expm(-step delta Q)` and innovation covariance `V = delta sd^2 sum_{j < step} phi^j phi^j'`;
+- `V` is obtained from `V - phi V phi' = delta sd^2 (I - Phi Phi')`.
+
+Checks: `V` equals the brute-force sum to 1e-12 (step 1000 and 10000); at `Delta = 0.1` the new simulator reproduces the variance (0.586 vs 0.587) and lag-1 autocorrelation (0.9184 vs 0.9186) of the existing fine-grid data.
+
+**New setting** in main: `sim_method <- "fine_grid"` (default, unchanged behaviour) or `"sampled"`.
+
+**Data set `Delta = 1`** (in `results/GrOU/W20/Tsec10000/`, files `D10000_*`): main with `Tsec <- 10000`, `sampling_freq_on_sim <- 1/10000`, `sim_method <- "sampled"`, `run_sim <- TRUE`; 10 replicates, 20 x 10000, seeds `set.seed(i*2)` as before. Same number of observations as the `Delta = 0.1` data, ten times the time span.
+
+**Unpenalised fits, current `mef_gauss_newton()` unchanged** (`fit_method <- "mef"`, 10 replicates, computed in Claude's workspace, R 4.3.3)
+
+| `n.obs.stima` | `Delta = 0.1` (`Tsec1000/D1000_*_MEF`) | `Delta = 1` (`Tsec10000/D10000_*_MEF`) |
+|---|---|---|
+| 1000 | all converged, mean distance from the truth 3.22 | 6 failed with an error, 4 stopped at 100 iterations |
+| 5000 | all converged, 1.19 | 5 failed, 5 stopped at 100 iterations |
+| 10000 | all converged, 0.82 | 4 failed, 6 stopped at 100 iterations |
+
+- At `Delta = 0.1`: bias of `theta1` -0.011 / -0.018 / -0.014, of `theta2` +0.202 / +0.039 / +0.020.
+- At `Delta = 1` **none of the 30 fits is usable**: the Gauss-Newton iteration diverges (distances from the truth mostly between 30 and 220). The summaries and plots of these fits are in the folder but are not meaningful.
+- For comparison, a step-controlled Gauss-Newton on the least-squares criterion (prototype, not in the repository) converges on the same `Delta = 1` data with mean distance 1.40 / 0.59 / 0.43.
+
 ### 9. `lambda` on the scale of the averaged estimating function (`scale_by_n`); automatic initial `rho_admm`
 
 Files: `functions/GrOU_functions_reorganized.R` (`cal_mef_admm()`, `grou_fit_tag()`, `format_dec_for_filename()`), `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_fit.R`, `cGrOU_plot.R`

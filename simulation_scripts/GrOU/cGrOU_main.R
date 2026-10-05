@@ -145,6 +145,10 @@ if (!file.rename(setting_tmp, setting_to_save)) {
 B <- 10                           # number of replicates
 sampling_freq_on_sim <- 1/1000    # sampling frequency on the simulation grid:
                                   # observed Delta = delta / sampling_freq_on_sim
+sim_method <- "fine_grid"         # "fine_grid": simulate the whole fine grid, then sample it
+                                  # "sampled"  : simulate directly at the sampling interval; same
+                                  #              distribution, no fine path in memory. Use it when
+                                  #              nT is too large (Tsec = 10000: nT = 1e8, 16 GB per path)
 save_ysim <- FALSE                # TRUE: also save the paths on the fine grid
                                   # (d x nT doubles per replicate: 1.6 GB each with
                                   #  d = 20, nT = 1e7). Seeds are fixed per replicate,

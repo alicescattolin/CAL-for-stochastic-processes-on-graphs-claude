@@ -39,8 +39,18 @@ if (!exists("B")) B <- 100                   # number of simulations
 ## sampling
 if (!exists("sampling_freq_on_sim"))    sampling_freq_on_sim <- 1/100      # options: 1/10, 1/100, 1/1000
 
-## keep and save the paths on the fine grid? (d x nT doubles per replicate)
+## how the sampled paths are generated
+##   "fine_grid" : simulate every point of the fine grid (step delta), then keep one point
+##                 every 1/sampling_freq_on_sim
+##   "sampled"   : simulate directly at the sampling interval, c_grou_sim_sampled(). Same
+##                 distribution as "fine_grid" (Gaussian innovations), but no fine path is built:
+##                 needed when nT is too large for memory (e.g. Tsec = 10000: nT = 1e8)
+if (!exists("sim_method")) sim_method <- "fine_grid"
+sim_method <- match.arg(sim_method, c("fine_grid", "sampled"))
+
+## keep and save the paths on the fine grid? (d x nT doubles per replicate; "fine_grid" only)
 if (!exists("save_ysim")) save_ysim <- FALSE
+if (sim_method == "sampled") save_ysim <- FALSE
 
 
 # sampling scheme ---------------------------------------------------------
@@ -61,7 +71,8 @@ sampling_info <- list(
   sampled_interval = sampled_interval,
   sampled_index = sampled_index,
   n.obs = n.obs,
-  B = B
+  B = B,
+  sim_method = sim_method
 )
 saveRDS(sampling_info,
         file.path(out_path, paste0(D_tag, "_sampling_info.rds")))
@@ -76,16 +87,23 @@ chunck_t0 <- Sys.time()
 for(i in 1:B){
   cat("\n replicate: ", i)
   set.seed(i*2)
-  y_i <- c_grou_sim(nT, delta, R = R, gamma = gamma0,
-                    rand.gen = rnorm, sd = sigmaeps,
-                    method = "exact")
 
-  # sampled dataset
-  y_sampled[[i]] <- y_i[, sampled_index, drop = FALSE]
+  if (sim_method == "sampled") {
+    # directly at the sampling interval
+    y_sampled[[i]] <- c_grou_sim_sampled(n.obs, delta, step = sampling_step,
+                                         R = R, gamma = gamma0, sd = sigmaeps)
+  } else {
+    y_i <- c_grou_sim(nT, delta, R = R, gamma = gamma0,
+                      rand.gen = rnorm, sd = sigmaeps,
+                      method = "exact")
 
-  if (save_ysim) y_sim[[i]] <- y_i
+    # sampled dataset
+    y_sampled[[i]] <- y_i[, sampled_index, drop = FALSE]
+
+    if (save_ysim) y_sim[[i]] <- y_i
+    rm(y_i)
+  }
 }
-rm(y_i)
 chunck_elapsed <- difftime(Sys.time(), chunck_t0, units = "secs")
 cat(sprintf("\n=== c_grou_sim finished: %.2f seconds ===\n",
             as.numeric(chunck_elapsed)))

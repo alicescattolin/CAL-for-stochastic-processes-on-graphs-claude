@@ -207,6 +207,63 @@ c_grou_sim <- function(nT, Delta, R, vec.r=NULL, gamma, rand.gen, y0 = NULL, met
   return(y)
 }
 
+c_grou_sim_sampled <- function(n.obs, delta, step, R, vec.r = NULL, gamma, sd = 1, y0 = NULL){
+
+  # Simulate the constrained GrOU process directly at the sampling interval Delta = step * delta,
+  # WITHOUT building the path on the fine grid.
+  #
+  # The result has exactly the same distribution as
+  #     y <- c_grou_sim(n.obs * step, delta, R, vec.r, gamma, rand.gen = rnorm, sd = sd, method = "exact")
+  #     y[, seq(step, n.obs * step, by = step)]
+  # but costs n.obs steps instead of n.obs * step, and needs no memory for the fine path
+  # (with step = 10000 and n.obs = 10000 the fine path would have 1e8 columns).
+  #
+  # Why it is the same: the fine scheme is  y_t = phi y_{t-1} + sqrt(delta) e_t,  e_t ~ N(0, sd^2 I),
+  # phi = expm(-delta Q). Iterating it `step` times gives
+  #     y_{t+step} = phi^step y_t + sqrt(delta) * sum_{j=0}^{step-1} phi^j e_{t+step-j},
+  # a Gaussian AR(1) with coefficient  Phi = phi^step = expm(-step delta Q)  and innovation covariance
+  #     V = delta sd^2 sum_{j=0}^{step-1} phi^j phi^j',
+  # which is the solution of  V - phi V phi' = delta sd^2 (I - Phi Phi').
+  # Only Gaussian innovations are covered (rand.gen = rnorm in c_grou_sim()).
+  #
+  #   *n.obs*   : scalar               number of sampled observations to simulate
+  #   *delta*   : scalar               step of the fine grid
+  #   *step*    : integer              number of fine steps between two observations
+  #   *R*       : [ n^2 x q ]          matrix of parameter constraints
+  #   *vec.r*   : [ n^2 x 1 ]          vector of parameter shift ; if NULL, it's set to zero
+  #   *gamma*   : [ q x 1 ]            unconstrained parameters
+  #   *sd*      : scalar               standard deviation of the innovations e_t
+  #   *y0*      : [ n x 1 ]            value of the process at time 0; if NULL, it's set to zero
+  #
+  # OUTPUT
+  #   [ n x n.obs ] matrix; column k is the process at time k * step * delta.
+
+  n <- sqrt(nrow(R))
+  if(is.null(vec.r)) vec.r = rep(0, n^2)
+  Q = matrix(R %*% gamma + vec.r, nrow = n)
+
+  phi <- expm(- delta * Q) %>% as.matrix()            # one fine step
+  Phi <- expm(- step * delta * Q) %>% as.matrix()     # `step` fine steps
+
+  # innovation covariance over `step` fine steps (discrete Lyapunov equation, solved in vec form)
+  V <- solve(diag(n^2) - kronecker(phi, phi),
+             as.numeric(delta * sd^2 * (diag(n) - Phi %*% t(Phi))))
+  V <- matrix(V, nrow = n)
+  L <- t(chol((V + t(V)) / 2))                        # V = L L'
+
+  eps <- L %*% matrix(rnorm(n * n.obs), nrow = n, ncol = n.obs)
+
+  y <- matrix(NA, nrow = n, ncol = n.obs)
+  if(is.null(y0)) y0 = rep(0, n)
+
+  y[,1] = Phi %*% y0 + eps[,1]
+  if (n.obs > 1)
+    for(k in 2:n.obs)
+      y[,k] = Phi %*% y[,(k-1)] + eps[,k]
+
+  return(y)
+}
+
 conditional_expectation <- function(M, theta, Delta, nT, W, sigmaeps, method, y0){
   
   #   *M*           : scalar               number of indep trajectories
