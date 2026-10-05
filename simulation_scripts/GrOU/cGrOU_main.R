@@ -44,7 +44,7 @@ for (a in commandArgs(trailingOnly = TRUE)) {
 cli_run_settings <- c("run_sim", "run_fit", "run_plot")
 cli_fit_settings <- c("fit_method", "adapt_weights", "scale_by_n", "lambda_grid", "rho_adapt_grid",
                       "Bstima", "n.obs.stima.grid",
-                      "maxiter.mef", "mef_step_control", "maxiter.cal", "rho_admm", "abstol.cal", "reltol.cal",
+                      "maxiter.mef", "step_control", "maxiter.cal", "rho_admm", "abstol.cal", "reltol.cal",
                       "cv_min_train", "cv_k", "cv_window",
                       "parallel", "n_workers", "restart_fit", "save_full_fits",
                       "plots_per_grid_point")
@@ -215,14 +215,20 @@ n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the f
 ## algorithm -----------------------------------------------------------------
 
 maxiter.mef <- 100                # Gauss-Newton iterations (unpenalised / first stage)
-mef_step_control <- FALSE         # used by (a) only
-#   FALSE  original iteration: full Newton step on the estimating function. Fine at Delta = 0.1,
+step_control <- FALSE             # how gamma is updated, in all four methods
+#   FALSE  original algorithm: full Newton-type step on the estimating function G_n; the
+#          penalised criterion is 0.5 ||G_n||^2 + lambda * penalty. Fine at Delta = 0.1,
 #          diverges at Delta = 1.
-#   TRUE   Gauss-Newton with step control on the least-squares criterion, see
-#          mef_gauss_newton(). Needed at Delta = 1; at Delta = 0.1 the estimates differ from
-#          the original ones by about 1% of their estimation error. Files end in "_stepctrl".
-#   The first-stage fit inside (b), (c), (d) and the penalised fit itself still use the
-#   original iteration.
+#   TRUE   Gauss-Newton with step control on the least-squares criterion S (see
+#          mef_gauss_newton() and cal_mef_admm()); the penalised criterion is
+#          S + lambda * penalty. Needed at Delta = 1. Files end in "_stepctrl".
+#          - unpenalised fit: at Delta = 0.1 it differs from the original one by about 1% of
+#            its estimation error;
+#          - penalised fits: a DIFFERENT estimator, and lambda has another scale. With
+#            scale_by_n = TRUE use a grid around
+#              lambda_grid <- 10^(seq(-5.5, -3.5, length.out = 5))    # Delta = 0.1
+#              lambda_grid <- 10^(seq(-5, -3, length.out = 5))        # Delta = 1
+#            (ranges where the sparsity changes on replicate 1; not tuned further)
 maxiter.cal <- 1000               # ADMM iterations
 rho_admm    <- "auto"             # initial ADMM penalty parameter: a number, or "auto" =
                                   # trace(J'J) / trace(R'R) at the starting value. It only

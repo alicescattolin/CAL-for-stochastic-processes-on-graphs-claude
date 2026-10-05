@@ -7,6 +7,61 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-05
 
+### 12. `cal_mef_admm()`: step-controlled gamma update on the least-squares criterion (`step_control = TRUE`)
+
+Files: `functions/GrOU_functions_reorganized.R` (`cal_mef_admm()`, new `cgrou_ls_tools()`, `cv_cal_mef()`, `bic_cal_mef()`, `mef_gauss_newton()`, `grou_fit_tag()`), `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_fit.R`, `cGrOU_plot.R`
+
+**Option `step_control`** of `cal_mef_admm()`, default `FALSE` = the original algorithm (identical results, checked).
+
+With `TRUE` the penalised problem is
+
+```
+min  S(gamma) + lambda * sum(w * z)    subject to  R gamma = z,  z >= 0
+S(gamma) = 0.5 * sum_t || Y_t - expm(-Delta Q(gamma)) Y_{t-1} ||^2
+```
+
+and each ADMM iteration updates gamma with one Gauss-Newton step with step control on `A(gamma) = S(gamma) + rho/2 ||R gamma - z + u||^2`:
+
+1. direction from `(H + rho R'R) p = -grad A`, with the exact gradient of `S` and `H` the positive semidefinite D-term (shared helper `cgrou_ls_tools()`);
+2. step length 1, halved until `A` decreases enough (Armijo), then one quadratic-interpolation refinement;
+3. `z` and `u` updates, residuals and stopping rule as before.
+
+Also with `step_control = TRUE`:
+
+- the first-stage fit uses `mef_gauss_newton(step_control = TRUE)`;
+- **`rho` is kept within a range**: between 1/4 and 1e4 times `trace(H)/trace(R'R)` (new argument `rho_range`). Without the lower limit, small `lambda` made the doubling/halving rule shrink `rho` until gamma was hardly tied to `z`, and 3 of 11 test fits at `Delta = 1` wandered off;
+- `scale_by_n = TRUE` multiplies `lambda` by `(nT - 1)`, not `(nT - 1)^2`, because `S` is a sum, not a squared sum;
+- new outputs `criterion` (S per iteration) and `step_length`.
+
+**This is a different estimator** from the original one (`0.5 ||G_n||^2 + penalty`): the two criteria weigh the parameters differently, and `lambda` has another scale. Results with and without `step_control` are not comparable at equal `lambda`.
+
+**Scripts.** The setting is now called `step_control` (it replaces `mef_step_control` of entry 11) and applies to all four fit methods; `cv_cal_mef()` and `bic_cal_mef()` pass it on. File names end in `_stepctrl`. Suggested grids with `scale_by_n = TRUE`: `10^seq(-5.5, -3.5, length.out = 5)` at `Delta = 0.1`, `10^seq(-5, -3, length.out = 5)` at `Delta = 1`.
+
+**Checks**
+
+- `step_control = FALSE`: `z`, `gamma` and number of iterations identical to the previous version; the refactored `mef_gauss_newton()` reproduces the saved fits.
+- Optimality of the converged fits (44 fits, replicate 1, `Delta` 0.1 and 1, n 1000 and 10000, `lambda` from 1e-6 to 1e-1): stationarity `||grad S + R'y|| / ||grad S||` at most 6e-6, `y = lambda w` where `z > 0`, `y <= lambda w` where `z = 0`, `|R gamma - z|` at most 1e-5.
+- 43 of the 44 fits converged within 1000 iterations (7 to 654); the other one was at 1000 with the same accuracy.
+- All four fit methods run through the pipeline on 5 nodes.
+
+**What the path can achieve** (replicate 1, `rho_adapt = 1`, best compromise on the `lambda` scan; true edges kept / true zeros found)
+
+| | n = 1000 | n = 10000 |
+|---|---|---|
+| `Delta = 0.1` | 51% / 69% | 82% / 82% |
+| `Delta = 1` | 74% / 68% | 95% / 95% |
+
+**First run with BIC at `Delta = 1`** (`fit_method = "cal_bic"`, `step_control = TRUE`, `scale_by_n = TRUE`, `lambda_grid = 10^seq(-5, -3, length.out = 5)`, `rho_adapt_grid = c(0.5, 1, 2)`, 10 replicates; files `Tsec10000/D10000_rep10_nobs<n>_CALbic_..._nscaled_stepctrl*`)
+
+| `n.obs.stima` | selected | mean df (true 102) | true edges kept | true zeros found | bias `theta1` |
+|---|---|---|---|---|---|
+| 10000 | lambda 1e-5, rho_adapt 2, in all 10 | 91.5 | 89% | 98% | -0.114 |
+| 1000 | lambda 1e-3 (9) or 3.2e-4 (1), rho_adapt 2 | 1 to 16 | 21% | 100% | -0.497 |
+
+- At n = 10000 BIC now selects a model close to the true one (at `Delta = 0.1` it selected df 7). The selected pair is at a corner of the grid (smallest `lambda`, largest `rho_adapt`), so the grid should be extended in that direction before reading too much into it.
+- At n = 1000 BIC still selects an almost empty graph, and 30% of the fits at the selected corner stopped at `maxiter.cal`.
+- "True edges kept" in the two run rows is `prop.support.kept` of the summary, which also counts the 20 diagonal entries.
+
 ### 11. `mef_gauss_newton()`: Gauss-Newton with step control (`step_control = TRUE`)
 
 Files: `functions/GrOU_functions_reorganized.R` (`mef_gauss_newton()`, new `expm_frechet()`, `grou_fit_tag()`), `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_fit.R`, `cGrOU_plot.R`
@@ -29,7 +84,7 @@ It minimises the least-squares criterion `S(gamma) = 0.5 * sum_t ||Y_t - Phi(gam
 
 **New outputs** with `step_control = TRUE`: `converged`, `criterion` (S per iteration), `step_length`, `grad_norm`. New argument `gamma_init` (starting value).
 
-**Main**: `mef_step_control <- FALSE` (new setting; also on the command line). It applies to `fit_method = "mef"` only; file names end in `_MEF_stepctrl`. The first-stage fit inside the penalised methods, and the penalised fit itself (`cal_mef_admm()`), still use the original iteration, so **the penalised estimators still cannot be used at `Delta = 1`**.
+**Main**: `mef_step_control <- FALSE` (new setting; renamed `step_control` in entry 12). It applies to `fit_method = "mef"` only; file names end in `_MEF_stepctrl`. The first-stage fit inside the penalised methods, and the penalised fit itself (`cal_mef_admm()`), still use the original iteration, so **the penalised estimators still cannot be used at `Delta = 1`**.
 
 **Results, 20 nodes, 10 replicates** (mean distance of `gammahat` from the truth)
 
