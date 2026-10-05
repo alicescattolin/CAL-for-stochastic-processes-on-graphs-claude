@@ -44,7 +44,7 @@ for (a in commandArgs(trailingOnly = TRUE)) {
 cli_run_settings <- c("run_sim", "run_fit", "run_plot")
 cli_fit_settings <- c("fit_method", "adapt_weights", "scale_by_n", "lambda_grid", "rho_adapt_grid",
                       "Bstima", "n.obs.stima.grid",
-                      "maxiter.mef", "maxiter.cal", "rho_admm", "abstol.cal", "reltol.cal",
+                      "maxiter.mef", "mef_step_control", "maxiter.cal", "rho_admm", "abstol.cal", "reltol.cal",
                       "cv_min_train", "cv_k", "cv_window",
                       "parallel", "n_workers", "restart_fit", "save_full_fits",
                       "plots_per_grid_point")
@@ -215,6 +215,14 @@ n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the f
 ## algorithm -----------------------------------------------------------------
 
 maxiter.mef <- 100                # Gauss-Newton iterations (unpenalised / first stage)
+mef_step_control <- FALSE         # used by (a) only
+#   FALSE  original iteration: full Newton step on the estimating function. Fine at Delta = 0.1,
+#          diverges at Delta = 1.
+#   TRUE   Gauss-Newton with step control on the least-squares criterion, see
+#          mef_gauss_newton(). Needed at Delta = 1; at Delta = 0.1 the estimates differ from
+#          the original ones by about 1% of their estimation error. Files end in "_stepctrl".
+#   The first-stage fit inside (b), (c), (d) and the penalised fit itself still use the
+#   original iteration.
 maxiter.cal <- 1000               # ADMM iterations
 rho_admm    <- "auto"             # initial ADMM penalty parameter: a number, or "auto" =
                                   # trace(J'J) / trace(R'R) at the starting value. It only

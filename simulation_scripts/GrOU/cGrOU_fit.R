@@ -74,6 +74,7 @@ adapt_weights <- match.arg(adapt_weights, c("mef", "gamma0", "none"))
 
 ## algorithm
 if (!exists("maxiter.mef")) maxiter.mef <- 100
+if (!exists("mef_step_control")) mef_step_control <- FALSE   # "mef" only: Gauss-Newton with step control
 if (!exists("maxiter.cal")) maxiter.cal <- 1000
 if (!exists("rho_admm"))    rho_admm    <- 1      # number, or "auto"
 if (!exists("scale_by_n"))  scale_by_n  <- FALSE  # TRUE: lambda on the scale of the averaged estimating function
@@ -130,7 +131,8 @@ if (fit_method == "cal_cv") {
 ## name of this fit (also used by cGrOU_plot.R)
 fit_tag <- grou_fit_tag(fit_method, adapt_weights, lambda_grid.fit, rho_adapt_grid.fit,
                         sampling_freq = sampling_freq_on_sim, B = Bstima, n.obs = n.obs.stima,
-                        scale_by_n = (fit_method != "mef") && scale_by_n)
+                        scale_by_n = (fit_method != "mef") && scale_by_n,
+                        step_control = (fit_method == "mef") && mef_step_control)
 
 if (fit_method != "mef")
   cat(sprintf("\n lambda is on the scale of the %s estimating function%s; initial rho_admm: %s \n",
@@ -174,14 +176,16 @@ failed_fit <- function(e)
 
 if (fit_method == "mef") {
 
-  cat("\n Begin to fit the unpenalised cMEF estimator \n")
+  cat(sprintf("\n Begin to fit the unpenalised cMEF estimator%s \n",
+              if (mef_step_control) " - Gauss-Newton with step control on the least-squares criterion" else ""))
 
   fit_fun <- function(i) {
     Y_i <- y_sampled[[i]][, 1:n.obs.stima, drop = FALSE]
 
     tryCatch(
       mef_gauss_newton(Y_i, R, RtR = RtR, R_sparse = R_sparse,
-                       Delta = sampled_interval, maxiter = maxiter.mef),
+                       Delta = sampled_interval, maxiter = maxiter.mef,
+                       step_control = mef_step_control),
       error = failed_fit)
   }
 
@@ -385,6 +389,7 @@ fit_signature <- list(
   rho_adapt_grid = if (fit_method != "mef") rho_adapt_grid.fit,
   maxiter.mef = maxiter.mef, maxiter.cal = maxiter.cal, rho_admm = rho_admm,
   scale_by_n = if (fit_method != "mef") scale_by_n,
+  mef_step_control = if (fit_method == "mef") mef_step_control,
   abstol.cal = abstol.cal, reltol.cal = reltol.cal,
   cv = if (fit_method == "cal_cv") list(min_train, k_step, cv_window),
   save_full_fits = save_full_fits
@@ -419,6 +424,7 @@ meta <- list(
   sampled_interval     = sampled_interval,
   sampling_freq_on_sim = sampling_freq_on_sim,
   maxiter.mef    = maxiter.mef,
+  mef_step_control = if (fit_method == "mef") mef_step_control,
   date           = Sys.time(),
   session        = sessionInfo()                  # captures package versions
 )

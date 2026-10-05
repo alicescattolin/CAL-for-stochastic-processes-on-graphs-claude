@@ -30,7 +30,8 @@ format_dec_for_filename <- function(x, digits = 4) {
 
 grou_fit_tag <- function(method, adapt_weights = "mef",
                          lambda_grid = NULL, rho_adapt_grid = NULL,
-                         sampling_freq, B, n.obs, scale_by_n = FALSE) {
+                         sampling_freq, B, n.obs, scale_by_n = FALSE,
+                         step_control = FALSE) {
   # File-name tag of one fit configuration of the MC study. Shared by cGrOU_fit.R (which saves
   # <tag>.rds) and cGrOU_plot.R (which loads it), so the two can never disagree on the name.
   #
@@ -40,6 +41,8 @@ grou_fit_tag <- function(method, adapt_weights = "mef",
   #   *sampling_freq*  : sampling frequency on the simulation grid (e.g. 1/1000)
   #   *B*              : number of replicates fitted
   #   *n.obs*          : number of observations used in each fit
+  #   *step_control*   : method "mef" only: TRUE if mef_gauss_newton(step_control = TRUE) was
+  #                      used; adds "_stepctrl"
   #   *scale_by_n*     : TRUE if lambda is on the scale of the averaged estimating function
   #                      (see cal_mef_admm()); adds "_nscaled", so that such fits are never
   #                      mixed up with fits where lambda is on the original scale
@@ -53,7 +56,7 @@ grou_fit_tag <- function(method, adapt_weights = "mef",
   }
 
   base <- paste0("D", round(1 / sampling_freq), "_rep", B, "_nobs", n.obs)
-  if (method == "mef") return(paste0(base, "_MEF"))
+  if (method == "mef") return(paste0(base, "_MEF", if (isTRUE(step_control)) "_stepctrl"))
 
   m <- switch(method, cal_grid = "CALgrid", cal_cv = "CALcv", cal_bic = "CALbic",
               stop("unknown method: ", method))
@@ -684,8 +687,23 @@ gamma_update <- function(gamma_k, J_k, resid_k, R, RtR = NULL,
 
 }
 
+expm_frechet <- function(X, E) {
+  #   *X*, *E* : [ d x d ] matrices
+  #
+  # OUTPUT
+  #   [ d x d ] matrix L(X; E): the derivative of the matrix exponential at X in the direction E,
+  #   i.e. expm(X + h E) = expm(X) + h L(X; E) + o(h). It is the upper-right block of
+  #   expm( [ X  E ; 0  X ] ). When X and E commute it reduces to E %*% expm(X).
+
+  d <- nrow(X)
+  big <- rbind(cbind(X, E), cbind(matrix(0, d, d), X))
+  as.matrix(expm(big))[1:d, (d + 1):(2 * d), drop = FALSE]
+}
+
 mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, maxiter=100,
-                             eps_rel = 1e-8, eps_abs = 1e-8){
+                             eps_rel = 1e-8, eps_abs = 1e-8,
+                             step_control = FALSE, gamma_init = NULL,
+                             armijo = 1e-4, min_step = 1e-10, eps_crit = 1e-12){
 
   # Solves the (constrained, unpenalized) martingale estimating equations for gamma via
   # Gauss-Newton -- equivalent to cal_mef_admm() with lambda = 0 (no penalty terms).
@@ -696,13 +714,47 @@ mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, 
   #   *R_sparse* : R as sparse matrix     if NULL, the dense matrix is used to compute Jk
   #   *vec.r*    : NULL or [ d^2 x 1 ]    vector of parameter shift; if NULL, set to zero
   #   *Delta*    : scalar                 time step size = 1 / sampling freq
-  #   *maxiter*  : scalar                 number of Gauss-Newton iterations (no convergence
-  #                                       check here -- always runs the full maxiter)
+  #   *maxiter*  : scalar                 maximum number of Gauss-Newton iterations
+  #   *eps_rel*, *eps_abs* : scalars      stop when sum((gamma - gamma_prev)^2) < eps_rel * sum(gamma_prev^2) + eps_abs
+  #   *step_control* : logical            FALSE (default): the original iteration, a full Newton
+  #                                       step on constrained_mef() = 0 at every iteration. Fine
+  #                                       for small Delta (0.1); diverges for large Delta (1).
+  #                                       TRUE: Gauss-Newton with step control on the least-squares
+  #                                       criterion, see below.
+  #   *gamma_init* : [ q x 1 ] or NULL    starting value (step_control = TRUE only); NULL = zero
+  #   *armijo*, *min_step* : scalars      constants of the backtracking (step_control = TRUE only)
+  #   *eps_crit* : scalar                 step_control = TRUE only: also stop when an iteration
+  #                                       lowers S by less than eps_crit * S
+  #
+  # step_control = TRUE
+  #   Minimises the least-squares criterion
+  #       S(gamma) = 0.5 * sum_t || Y_t - Phi(gamma) Y_{t-1} ||^2 ,   Phi(gamma) = expm(-Delta Q(gamma)),
+  #   whose gradient is the estimating function with the exact derivative of the matrix exponential:
+  #       grad S = Delta * R' vec( L(-Delta Q'; N) ),   N = sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}',
+  #   L = expm_frechet(). constrained_mef() uses N Phi' in the place of L(-Delta Q'; N), which is
+  #   the same to first order in Delta, so for small Delta the two estimators are practically equal.
+  #   Each iteration:
+  #     1. direction p solving  H p = -grad S,  H = Delta^2 R' (D' x I) R,
+  #        D = sum_t (Phi Y_{t-1})(Phi Y_{t-1})'  (the D-term of compute_jac_mat(); positive
+  #        semidefinite, so p is always a descent direction for S);
+  #     2. step length t = 1, halved until  S(gamma + t p) <= S(gamma) + armijo * t * grad' p;
+  #     3. one refinement of t: the minimiser of the parabola through S(gamma), its slope and
+  #        S(gamma + t p) is tried and kept if it gives a smaller S. H leaves out the part of the
+  #        curvature that depends on the residuals; where that part is large the full step
+  #        overshoots and the iterates oscillate, and this refinement removes the oscillation.
+  #   S can only decrease, so the iteration cannot drift to the spurious solution with very large
+  #   mean reversion, where constrained_mef() vanishes but S is large.
   #
   # OUTPUT
   #   list(gamma = [ q x 1 ] final estimate,
-  #        gamma.hist = [ q x maxiter ] history of iterates,
-  #        r_norm = [ maxiter ] vector, sum((gamma - gamma_prev)^2) at each iteration)
+  #        gamma.hist = [ q x niter ] history of iterates,
+  #        r_norm = [ niter ] vector, sum((gamma - gamma_prev)^2) at each iteration,
+  #        niter = number of iterations)
+  #   and, with step_control = TRUE:
+  #        converged   = TRUE if a stopping rule was met before maxiter,
+  #        criterion   = [ niter + 1 ] vector, S at the start and after each iteration,
+  #        step_length = [ niter ] vector, accepted step length t of each iteration,
+  #        grad_norm   = [ niter ] vector, norm of grad S at the start of each iteration
   
 
   d  <- nrow(Y)
@@ -714,6 +766,113 @@ mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, 
   if(is.null(R_sparse) && mean(R!=0) < 0.1)
     R_sparse <- Matrix::Matrix(R, sparse = TRUE)
   
+
+  # ---- Gauss-Newton with step control on the least-squares criterion -------------------------
+  if (step_control) {
+
+    Rt <- if (is.null(R_sparse)) R else R_sparse          # only used in crossprod(Rt, .)
+
+    # cross-moments of the data: all the criterion needs, computed once
+    Y1 <- Y[, -1, drop = FALSE]
+    Y0 <- Y[, -nT, drop = FALSE]
+    C0 <- tcrossprod(Y1, Y0)                              # sum_t Y_t Y_{t-1}'
+    D0 <- tcrossprod(Y0)                                  # sum_t Y_{t-1} Y_{t-1}'
+    S0 <- sum(Y1^2)
+
+    Q_of   <- function(g) matrix(as.numeric(R %*% g) + vec.r, nrow = d)
+    Phi_of <- function(Qm) expm(- Delta * Qm) %>% as.matrix()
+    S_of   <- function(Phi) 0.5 * (S0 - 2 * sum(Phi * C0) + sum((Phi %*% D0) * Phi))
+
+    gamma <- if (is.null(gamma_init)) rep(0, q) else as.numeric(gamma_init)
+    Qm    <- Q_of(gamma)
+    Phi   <- Phi_of(Qm)
+    S_k   <- S_of(Phi)
+
+    gamma.hist  <- matrix(0, nrow = q, ncol = maxiter)
+    r_norm      <- numeric()
+    step_length <- numeric()
+    grad_norm   <- numeric()
+    criterion   <- S_k
+    converged   <- FALSE
+
+    for (k in 1:maxiter) {
+      gamma.hist[,k] <- gamma
+
+      # gradient of S
+      N    <- C0 - Phi %*% D0
+      grad <- Delta * as.numeric(crossprod(Rt, as.numeric(expm_frechet(- Delta * t(Qm), N))))
+      grad_norm[k] <- sqrt(sum(grad^2))
+
+      # Gauss-Newton curvature (positive semidefinite) and direction
+      H <- Delta^2 * as.matrix(crossprod(Rt, apply_DI(R, Phi %*% D0 %*% t(Phi), d)))
+      H <- (H + t(H)) / 2
+      ridge <- 1e-10 * mean(diag(H))
+      H.chol <- NULL
+      for (try in 1:8) {
+        H.chol <- tryCatch(chol(H + ridge * diag(q)), error = function(e) NULL)
+        if (!is.null(H.chol)) break
+        ridge <- ridge * 100
+      }
+      if (is.null(H.chol)) stop("mef_gauss_newton: the Gauss-Newton matrix is not positive definite")
+      p     <- - backsolve(H.chol, forwardsolve(t(H.chol), grad))
+      slope <- sum(grad * p)                              # < 0
+
+      # backtracking on S
+      t_k <- 1
+      repeat {
+        gamma_new <- gamma + t_k * p
+        Q_new     <- Q_of(gamma_new)
+        Phi_new   <- Phi_of(Q_new)
+        S_new     <- S_of(Phi_new)
+        if (is.finite(S_new) && S_new <= S_k + armijo * t_k * slope) break
+        t_k <- t_k / 2
+        if (t_k < min_step) break
+      }
+
+      # refinement of the step length by quadratic interpolation
+      if (t_k >= min_step) {
+        curv <- S_new - S_k - slope * t_k                 # = 0.5 * t_k^2 * curvature of S along p
+        if (is.finite(curv) && curv > 0) {
+          t_q <- - slope * t_k^2 / (2 * curv)
+          if (t_q > 0.1 * t_k && t_q < 0.95 * t_k) {
+            gamma_q <- gamma + t_q * p
+            Q_q     <- Q_of(gamma_q)
+            Phi_q   <- Phi_of(Q_q)
+            S_q     <- S_of(Phi_q)
+            if (is.finite(S_q) && S_q < S_new) {
+              t_k <- t_q; gamma_new <- gamma_q; Q_new <- Q_q; Phi_new <- Phi_q; S_new <- S_q
+            }
+          }
+        }
+      }
+
+      if (t_k < min_step) {
+        # no step decreases S any further: gamma is, to rounding error, a stationary point
+        converged <- TRUE
+        r_norm[k] <- 0
+        step_length[k] <- 0
+        criterion[k + 1] <- S_k
+        break
+      }
+
+      r_norm[k]        <- sum((gamma_new - gamma)^2)
+      step_length[k]   <- t_k
+      criterion[k + 1] <- S_new
+      small_step <- r_norm[k] < eps_rel * sum(gamma^2) + eps_abs
+      small_gain <- (S_k - S_new) < eps_crit * abs(S_k)
+
+      gamma <- gamma_new; Qm <- Q_new; Phi <- Phi_new; S_k <- S_new
+
+      if (small_step || small_gain) { converged <- TRUE; break }
+    }
+
+    return(list(gamma = gamma, gamma.hist = gamma.hist[, 1:k, drop = FALSE], r_norm = r_norm, niter = k,
+                converged = converged, criterion = criterion,
+                step_length = step_length, grad_norm = grad_norm))
+  }
+
+
+  # ---- original iteration: full Newton step on the estimating function ------------------------
   
   # Initialize
   gamma <- rep(0, q)

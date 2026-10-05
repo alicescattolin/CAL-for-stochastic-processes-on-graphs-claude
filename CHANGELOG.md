@@ -7,6 +7,43 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-05
 
+### 11. `mef_gauss_newton()`: Gauss-Newton with step control (`step_control = TRUE`)
+
+Files: `functions/GrOU_functions_reorganized.R` (`mef_gauss_newton()`, new `expm_frechet()`, `grou_fit_tag()`), `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_fit.R`, `cGrOU_plot.R`
+
+**Problem.** The original iteration takes a full Newton step on `constrained_mef() = 0` at every iteration. At `Delta = 1` its Jacobian is inaccurate and indefinite away from the solution, nothing limits the step, and the iterates run off to the spurious solution with very large mean reversion (`Phi ~ 0`), where the estimating function vanishes. On the `Delta = 1` data none of 30 fits was usable (entry 10).
+
+**New option `step_control = TRUE`** (default `FALSE`: the original iteration, reproduces the saved fits exactly).
+
+It minimises the least-squares criterion `S(gamma) = 0.5 * sum_t ||Y_t - Phi(gamma) Y_{t-1}||^2`, `Phi = expm(-Delta Q)`:
+
+1. **Gradient**, exact: `grad S = Delta * R' vec(L(-Delta Q'; N))`, `N = sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}'`, with `L` the derivative of the matrix exponential (`expm_frechet()`, one 2d x 2d exponential).
+2. **Direction** `p` from `H p = -grad S`, `H = Delta^2 R'(D' x I)R`, `D = sum_t (Phi Y_{t-1})(Phi Y_{t-1})'`. This is the D-term of `compute_jac_mat()`; it is positive semidefinite, so `p` always points downhill.
+3. **Step length**: start at 1 and halve until `S(gamma + t p) <= S(gamma) + 1e-4 * t * grad' p` (Armijo rule).
+4. **Refinement**: the minimiser of the parabola through `S(gamma)`, its slope and `S(gamma + t p)` is tried and kept if it lowers `S`. Without it, a few fits oscillated for hundreds of iterations with steps of size 3e-4.
+5. **Stop** when the step is small (same rule as before) or `S` decreases by less than `1e-12 * S`.
+
+`S` can only decrease, and at the spurious solution `S` is large, so the iteration cannot go there.
+
+**The estimator changes slightly.** `constrained_mef()` uses `N Phi'` where the exact gradient has `L(-Delta Q'; N)`; the two agree to first order in `Delta`. With `step_control = TRUE` the estimator is exactly the least-squares estimator.
+
+**New outputs** with `step_control = TRUE`: `converged`, `criterion` (S per iteration), `step_length`, `grad_norm`. New argument `gamma_init` (starting value).
+
+**Main**: `mef_step_control <- FALSE` (new setting; also on the command line). It applies to `fit_method = "mef"` only; file names end in `_MEF_stepctrl`. The first-stage fit inside the penalised methods, and the penalised fit itself (`cal_mef_admm()`), still use the original iteration, so **the penalised estimators still cannot be used at `Delta = 1`**.
+
+**Results, 20 nodes, 10 replicates** (mean distance of `gammahat` from the truth)
+
+| `n.obs.stima` | `Delta = 0.1`, original | `Delta = 0.1`, step control | `Delta = 1`, original | `Delta = 1`, step control |
+|---|---|---|---|---|
+| 1000 | 3.220 | 3.221 | not usable | 1.398 |
+| 5000 | 1.189 | 1.189 | not usable | 0.591 |
+| 10000 | 0.821 | 0.821 | not usable | 0.427 |
+
+- All 60 step-controlled fits converged: 4 to 6 iterations at `Delta = 0.1`, 9 to 22 at `Delta = 1`, under 0.5 s each.
+- At `Delta = 0.1` the two estimates of the same replicate differ by 0.03 to 0.06 (n = 1000) and 0.003 to 0.005 (n = 10000), i.e. about 1% of the estimation error.
+- At `Delta = 1`: bias of `theta1` +0.040 / +0.004 / -0.009, of `theta2` +0.019 / +0.005 / +0.003.
+- Fits saved in `results/GrOU/W20/Tsec10000/` as `D10000_rep10_nobs<n>_MEF_stepctrl*` (computed in Claude's workspace, R 4.3.3).
+
 ### 10. Simulation directly at the sampling interval (`sim_method = "sampled"`); unpenalised fits at `Delta = 0.1` and `Delta = 1`
 
 Files: `functions/GrOU_functions_reorganized.R` (new `c_grou_sim_sampled()`), `simulation_scripts/GrOU/cGrOU_sim.R`, `cGrOU_main.R`
