@@ -7,6 +7,59 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-05
 
+### 13. Settings for the cross-validation run at `Delta = 1` (step control, wider `lambda` grid)
+
+Files: `simulation_scripts/GrOU/cGrOU_main.R` (settings and comments only, no change in the functions).
+
+**Settings now in main**
+
+| Setting | Value | Before |
+|---|---|---|
+| `Tsec` | `10000` | `1000` |
+| `sampling_freq_on_sim` | `1/10000` (`Delta = 1`) | `1/1000` (`Delta = 0.1`) |
+| `sim_method` | `"sampled"` | `"fine_grid"` |
+| `fit_method` | `"cal_cv"` | same |
+| `step_control` | `TRUE` | `FALSE` |
+| `scale_by_n` | `TRUE` | same |
+| `lambda_grid` | `10^(seq(-6, -2.5, length.out = 8))` | `10^(seq(-7, -5, length.out = 5))` |
+| `rho_adapt_grid` | `c(0.5, 1, 2)` | same |
+| `rho_admm` | `"auto"` | same |
+| `n.obs.stima.grid` | `c(1000, 5000, 10000)` | same |
+| `Bstima` | `10` | same |
+
+- `run_sim` stays `FALSE`: the data set `results/GrOU/W20/Tsec10000/D10000_rep10_ysampled.rds` is used.
+- CV folds are unchanged: first training block n/2, test block n/10, expanding window (5 folds).
+- The settings of the `Delta = 0.1` data set are kept as comments in main.
+
+**Why this `lambda` grid**
+
+The grid is `1e-6, 3.2e-6, 1e-5, 3.2e-5, 1e-4, 3.2e-4, 1e-3, 3.2e-3`. It is empirical, from replicate 1 only.
+
+- Range: with `rho_adapt = 1` the fit goes from almost all edges kept (`1e-5`) to an empty graph (`1e-2`) at n = 1000 and n = 10000.
+- Lower end: the BIC selection at n = 10000 (entry 12) chose `1e-5` in all 10 replicates, the smallest value of the grid used there, so `1e-6` and `3.2e-6` are added.
+- Upper end: a test CV at n = 1000 (replicate 1) gave the smallest error at `1e-3`, so `3.2e-3` is added to keep `1e-3` inside the grid.
+
+Test CV at n = 1000, replicate 1 (mean prediction error over the 5 folds, standard error about 0.05):
+
+| `lambda` | `rho_adapt = 1` | `rho_adapt = 2` |
+|---|---|---|
+| `1e-4` | 31.364 | not run |
+| `1e-3` | 31.247 | 31.286 |
+| `3.2e-3` | 31.267 | 31.293 |
+| `1e-2` | 31.311 | 31.313 |
+
+The differences are of the size of one to two standard errors: the CV criterion is flat at n = 1000.
+
+**To check after the run**
+
+- In `*_selected.csv`: the selected `lambda` should not be at an end of the grid (`1e-6` or `3.2e-3`).
+- Result files: `results/GrOU/W20/Tsec10000/D10000_rep10_nobs<n>_CALcv_wMEF_lam1em06-0p0032_rho0p5-2_nscaled_stepctrl.*`
+
+**Checks done**
+
+- Main run end to end on 1 replicate, n = 1000, 2 values of `lambda` (CV, final fit, summary, plots): no error, 5 valid folds per grid point.
+- Time in that test: about 5 s per fit; about 7 s per fit with the larger `lambda` values. The full run has 121 fits per replicate (5 folds x 24 grid points + the final fit).
+
 ### 12. `cal_mef_admm()`: step-controlled gamma update on the least-squares criterion (`step_control = TRUE`)
 
 Files: `functions/GrOU_functions_reorganized.R` (`cal_mef_admm()`, new `cgrou_ls_tools()`, `cv_cal_mef()`, `bic_cal_mef()`, `mef_gauss_newton()`, `grou_fit_tag()`), `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_fit.R`, `cGrOU_plot.R`

@@ -66,7 +66,8 @@ apply_cli <- function(settings) {
 # set to FALSE to skip a step (e.g. to refit with another method on the same
 # simulated data, or to redo the plots only)
 
-run_sim  <- FALSE   # the sampled paths for d = 20, Tsec = 1000, D1000 are already in results/
+run_sim  <- FALSE   # the sampled paths for d = 20 are already in results/:
+                    #   Tsec = 10000, D10000 (Delta = 1)   and   Tsec = 1000, D1000 (Delta = 0.1)
 run_fit  <- TRUE
 run_plot <- TRUE
 
@@ -76,7 +77,8 @@ apply_cli(cli_run_settings)
 # SETTING --------------------------------------------------------------------
 
 ## time  ---------------------------------------------------------------------
-Tsec  <- 1000                                     # length of time interval in sec
+Tsec  <- 10000                                    # length of time interval in sec
+# Tsec  <- 1000                                   # data set with Delta = 0.1 (see below)
 delta <- 1 / 1e4                                  # step of the simulation grid
 nT    <- round(Tsec / delta)                      # number of simulated time points
 
@@ -143,12 +145,15 @@ if (!file.rename(setting_tmp, setting_to_save)) {
 # SIMULATION and SAMPLE ------------------------------------------------------
 
 B <- 10                           # number of replicates
-sampling_freq_on_sim <- 1/1000    # sampling frequency on the simulation grid:
+sampling_freq_on_sim <- 1/10000   # sampling frequency on the simulation grid:
                                   # observed Delta = delta / sampling_freq_on_sim
-sim_method <- "fine_grid"         # "fine_grid": simulate the whole fine grid, then sample it
+sim_method <- "sampled"           # "fine_grid": simulate the whole fine grid, then sample it
                                   # "sampled"  : simulate directly at the sampling interval; same
                                   #              distribution, no fine path in memory. Use it when
                                   #              nT is too large (Tsec = 10000: nT = 1e8, 16 GB per path)
+# The two data sets in results/ (10 replicates x 10000 observations each):
+#   Delta = 1   : Tsec <- 10000, sampling_freq_on_sim <- 1/10000, sim_method <- "sampled"
+#   Delta = 0.1 : Tsec <- 1000,  sampling_freq_on_sim <- 1/1000,  sim_method <- "fine_grid"
 save_ysim <- FALSE                # TRUE: also save the paths on the fine grid
                                   # (d x nT doubles per replicate: 1.6 GB each with
                                   #  d = 20, nT = 1e7). Seeds are fixed per replicate,
@@ -186,16 +191,30 @@ adapt_weights <- "mef"            # used by (b), (c) and (d)
 #             rho_adapt_grid is ignored
 
 scale_by_n <- TRUE                # scale on which lambda_grid is given, used by (b), (c) and (d)
-#   TRUE   lambda is the penalty on the AVERAGED estimating function G_n / (n.obs.stima - 1).
-#          The fit multiplies it by (n.obs.stima - 1)^2, which gives exactly the same
-#          estimator as before; only the labelling of lambda changes, so that one grid means
-#          the same thing for every n.obs.stima (and in every CV fold).
+#   TRUE   lambda is the penalty on the AVERAGED criterion. The fit multiplies it by
+#          (n.obs.stima - 1)^2 (step_control = FALSE, estimating function G_n) or by
+#          (n.obs.stima - 1) (step_control = TRUE, least-squares criterion S), which gives
+#          exactly the same estimator as before; only the labelling of lambda changes, so that
+#          one grid means the same thing for every n.obs.stima (and in every CV fold).
 #   FALSE  lambda is the penalty on the summed estimating function (as in the first runs):
 #          the same lambda is a weaker penalty in a longer sample.
 
-lambda_grid    <- 10^(seq(-7, -5, length.out = 5))    # with scale_by_n = TRUE
-# on the summed scale this is 0.1 ... 10 at n.obs.stima = 1000 (the grid of the first runs),
-# 2.5 ... 250 at 5000 and 10 ... 1000 at 10000
+lambda_grid    <- 10^(seq(-6, -2.5, length.out = 8))  # Delta = 1, step_control = TRUE, scale_by_n = TRUE
+# 1e-6, 3.2e-6, 1e-5, 3.2e-5, 1e-4, 3.2e-4, 1e-3, 3.2e-3 (half a decade apart).
+# Empirical choice, from replicate 1 only:
+#   - the fit goes from almost all edges kept (1e-5) to an empty graph (1e-2) at
+#     n.obs.stima = 1000 and 10000;
+#   - lower end: the BIC selection at n.obs.stima = 10000 stopped at 1e-5, the smallest value
+#     of 10^seq(-5, -3), so 1e-6 and 3.2e-6 are added;
+#   - upper end: at n.obs.stima = 1000 the CV error is smallest at 1e-3 (3.2e-3 and 1e-2 are
+#     worse), so 3.2e-3 is added to keep 1e-3 inside the grid.
+# The same grid is used for every n.obs.stima: check in *_selected.csv that the selected
+# lambda is not at an end of the grid.
+#
+# grids of the earlier runs (step_control = FALSE, Delta = 0.1):
+# lambda_grid    <- 10^(seq(-7, -5, length.out = 5))  # scale_by_n = TRUE; on the summed scale
+#                                                     # 0.1 ... 10 at n.obs.stima = 1000,
+#                                                     # 2.5 ... 250 at 5000, 10 ... 1000 at 10000
 # lambda_grid    <- 10^(seq(-1, 1, length.out = 5))   # grid of the first runs, with scale_by_n = FALSE
 # lambda_grid    <- 1e-6                               # single value
 
@@ -215,7 +234,7 @@ n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the f
 ## algorithm -----------------------------------------------------------------
 
 maxiter.mef <- 100                # Gauss-Newton iterations (unpenalised / first stage)
-step_control <- FALSE             # how gamma is updated, in all four methods
+step_control <- TRUE              # how gamma is updated, in all four methods
 #   FALSE  original algorithm: full Newton-type step on the estimating function G_n; the
 #          penalised criterion is 0.5 ||G_n||^2 + lambda * penalty. Fine at Delta = 0.1,
 #          diverges at Delta = 1.
@@ -227,12 +246,13 @@ step_control <- FALSE             # how gamma is updated, in all four methods
 #          - penalised fits: a DIFFERENT estimator, and lambda has another scale. With
 #            scale_by_n = TRUE use a grid around
 #              lambda_grid <- 10^(seq(-5.5, -3.5, length.out = 5))    # Delta = 0.1
-#              lambda_grid <- 10^(seq(-5, -3, length.out = 5))        # Delta = 1
+#              lambda_grid <- 10^(seq(-6, -2.5, length.out = 8))      # Delta = 1
 #            (ranges where the sparsity changes on replicate 1; not tuned further)
 maxiter.cal <- 1000               # ADMM iterations
 rho_admm    <- "auto"             # initial ADMM penalty parameter: a number, or "auto" =
-                                  # trace(J'J) / trace(R'R) at the starting value. It only
-                                  # affects the speed of the ADMM, not the estimate.
+                                  # trace(J'J) / trace(R'R) at the starting value (trace(H) /
+                                  # trace(R'R) with step_control = TRUE). It only affects the
+                                  # speed of the ADMM, not the estimate.
 abstol.cal  <- 1e-6               # ADMM tolerances, used in CV fits and final fits
 reltol.cal  <- 1e-6
 
