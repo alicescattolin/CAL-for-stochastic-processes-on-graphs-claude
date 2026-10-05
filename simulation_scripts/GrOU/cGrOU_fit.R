@@ -75,7 +75,8 @@ adapt_weights <- match.arg(adapt_weights, c("mef", "gamma0", "none"))
 ## algorithm
 if (!exists("maxiter.mef")) maxiter.mef <- 100
 if (!exists("maxiter.cal")) maxiter.cal <- 1000
-if (!exists("rho_admm"))    rho_admm    <- 1
+if (!exists("rho_admm"))    rho_admm    <- 1      # number, or "auto"
+if (!exists("scale_by_n"))  scale_by_n  <- FALSE  # TRUE: lambda on the scale of the averaged estimating function
 if (!exists("abstol.cal"))  abstol.cal  <- 1e-6
 if (!exists("reltol.cal"))  reltol.cal  <- 1e-6
 
@@ -128,7 +129,14 @@ if (fit_method == "cal_cv") {
 
 ## name of this fit (also used by cGrOU_plot.R)
 fit_tag <- grou_fit_tag(fit_method, adapt_weights, lambda_grid.fit, rho_adapt_grid.fit,
-                        sampling_freq = sampling_freq_on_sim, B = Bstima, n.obs = n.obs.stima)
+                        sampling_freq = sampling_freq_on_sim, B = Bstima, n.obs = n.obs.stima,
+                        scale_by_n = (fit_method != "mef") && scale_by_n)
+
+if (fit_method != "mef")
+  cat(sprintf("\n lambda is on the scale of the %s estimating function%s; initial rho_admm: %s \n",
+              if (scale_by_n) "AVERAGED" else "summed",
+              if (scale_by_n) sprintf(" (multiplied by (n.obs.stima - 1)^2 = %.4g inside the fit)", (n.obs.stima - 1)^2) else "",
+              as.character(rho_admm)))
 
 ## helpers
 slim_fit <- function(fit) {
@@ -219,7 +227,7 @@ if (fit_method == "cal_grid") {
                               fit_adapt = fit_adapt_i, rho_adapt = grid$rho_adapt[g],
                               rho = rho_admm,
                               damping = 0, maxiter = maxiter.cal,
-                              abstol = abstol.cal, reltol = reltol.cal)),
+                              abstol = abstol.cal, reltol = reltol.cal, scale_by_n = scale_by_n)),
         error = failed_fit)
     })
 
@@ -258,7 +266,7 @@ if (fit_method == "cal_cv") {
                              rho = rho_admm,
                              min_train = min_train, k = k_step, window = cv_window,
                              damping = 0, maxiter = maxiter.cal,
-                             abstol = abstol.cal, reltol = reltol.cal,
+                             abstol = abstol.cal, reltol = reltol.cal, scale_by_n = scale_by_n,
                              verbose = FALSE)
       } else {
         cv_res <- list(best_lambda = grid$lambda[1], best_rho_adapt = grid$rho_adapt[1],
@@ -271,7 +279,7 @@ if (fit_method == "cal_cv") {
                                 fit_adapt = fit_adapt_arg, rho_adapt = cv_res$best_rho_adapt,
                                 rho = rho_admm,
                                 damping = 0, maxiter = maxiter.cal, maxiter.mef = maxiter.mef,
-                                abstol = abstol.cal, reltol = reltol.cal)
+                                abstol = abstol.cal, reltol = reltol.cal, scale_by_n = scale_by_n)
 
       list(cv = cv_res, fit = slim_fit(final_fit))
     },
@@ -315,7 +323,7 @@ if (fit_method == "cal_bic") {
                                Delta = sampled_interval, fit_adapt = fit_adapt_arg,
                                rho = rho_admm,
                                damping = 0, maxiter = maxiter.cal, maxiter.mef = maxiter.mef,
-                               abstol = abstol.cal, reltol = reltol.cal,
+                               abstol = abstol.cal, reltol = reltol.cal, scale_by_n = scale_by_n,
                                verbose = FALSE)
         final_fit <- bic_res$best_fit
         bic_res$best_fit <- NULL          # stored once, as `fit`
@@ -325,7 +333,7 @@ if (fit_method == "cal_bic") {
                                   fit_adapt = fit_adapt_arg, rho_adapt = grid$rho_adapt[1],
                                   rho = rho_admm,
                                   damping = 0, maxiter = maxiter.cal, maxiter.mef = maxiter.mef,
-                                  abstol = abstol.cal, reltol = reltol.cal)
+                                  abstol = abstol.cal, reltol = reltol.cal, scale_by_n = scale_by_n)
         bic_res <- list(best_lambda = grid$lambda[1], best_rho_adapt = grid$rho_adapt[1],
                         selection_skipped = TRUE)
       }
@@ -376,6 +384,7 @@ fit_signature <- list(
   lambda_grid = if (fit_method != "mef") lambda_grid.fit,
   rho_adapt_grid = if (fit_method != "mef") rho_adapt_grid.fit,
   maxiter.mef = maxiter.mef, maxiter.cal = maxiter.cal, rho_admm = rho_admm,
+  scale_by_n = if (fit_method != "mef") scale_by_n,
   abstol.cal = abstol.cal, reltol.cal = reltol.cal,
   cv = if (fit_method == "cal_cv") list(min_train, k_step, cv_window),
   save_full_fits = save_full_fits
@@ -415,6 +424,7 @@ meta <- list(
 )
 if (fit_method != "mef")
   meta <- c(meta, list(lambda_grid = lambda_grid.fit, rho_adapt_grid = rho_adapt_grid.fit,
+                       scale_by_n = scale_by_n,
                        rho_admm = rho_admm, maxiter.cal = maxiter.cal,
                        abstol.cal = abstol.cal, reltol.cal = reltol.cal))
 if (fit_method == "cal_cv")

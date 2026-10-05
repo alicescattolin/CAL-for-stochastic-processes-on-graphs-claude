@@ -42,7 +42,7 @@ for (a in commandArgs(trailingOnly = TRUE)) {
 }
 
 cli_run_settings <- c("run_sim", "run_fit", "run_plot")
-cli_fit_settings <- c("fit_method", "adapt_weights", "lambda_grid", "rho_adapt_grid",
+cli_fit_settings <- c("fit_method", "adapt_weights", "scale_by_n", "lambda_grid", "rho_adapt_grid",
                       "Bstima", "n.obs.stima.grid",
                       "maxiter.mef", "maxiter.cal", "rho_admm", "abstol.cal", "reltol.cal",
                       "cv_min_train", "cv_k", "cv_window",
@@ -181,9 +181,19 @@ adapt_weights <- "mef"            # used by (b), (c) and (d)
 #   "none"    no adaptive weights (fit_adapt = FALSE)               -> plain lasso;
 #             rho_adapt_grid is ignored
 
-lambda_grid    <- 10^(seq(-1, 1, length.out = 5))
-# lambda_grid    <- c(0.001, 0.005, 0.01, 0.05, 0.1)
-# lambda_grid    <- 1                                  # single value
+scale_by_n <- TRUE                # scale on which lambda_grid is given, used by (b), (c) and (d)
+#   TRUE   lambda is the penalty on the AVERAGED estimating function G_n / (n.obs.stima - 1).
+#          The fit multiplies it by (n.obs.stima - 1)^2, which gives exactly the same
+#          estimator as before; only the labelling of lambda changes, so that one grid means
+#          the same thing for every n.obs.stima (and in every CV fold).
+#   FALSE  lambda is the penalty on the summed estimating function (as in the first runs):
+#          the same lambda is a weaker penalty in a longer sample.
+
+lambda_grid    <- 10^(seq(-7, -5, length.out = 5))    # with scale_by_n = TRUE
+# on the summed scale this is 0.1 ... 10 at n.obs.stima = 1000 (the grid of the first runs),
+# 2.5 ... 250 at 5000 and 10 ... 1000 at 10000
+# lambda_grid    <- 10^(seq(-1, 1, length.out = 5))   # grid of the first runs, with scale_by_n = FALSE
+# lambda_grid    <- 1e-6                               # single value
 
 rho_adapt_grid <- c(0.5, 1, 2)
 # rho_adapt_grid <- c(2, 4, 10)
@@ -202,7 +212,9 @@ n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the f
 
 maxiter.mef <- 100                # Gauss-Newton iterations (unpenalised / first stage)
 maxiter.cal <- 1000               # ADMM iterations
-rho_admm    <- 1                  # initial ADMM penalty parameter
+rho_admm    <- "auto"             # initial ADMM penalty parameter: a number, or "auto" =
+                                  # trace(J'J) / trace(R'R) at the starting value. It only
+                                  # affects the speed of the ADMM, not the estimate.
 abstol.cal  <- 1e-6               # ADMM tolerances, used in CV fits and final fits
 reltol.cal  <- 1e-6
 

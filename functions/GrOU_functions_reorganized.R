@@ -16,6 +16,12 @@ library(progressr)
 
 
 format_dec_for_filename <- function(x, digits = 4) {
+  # values too small for `digits` decimals (e.g. lambda = 1e-7 on the scale of the averaged
+  # estimating function) are written in scientific notation: 3.16e-07 -> "3p16em07"
+  if (x != 0 && abs(x) < 10^(-digits)) {
+    s <- format(signif(x, 3), scientific = TRUE)
+    return(gsub("-", "m", gsub("\\.", "p", s)))
+  }
   s <- sprintf(paste0("%.", digits, "f"), x)   # fixed decimal places -- consistent every time
   s <- sub("0+$", "", s)                       # strip trailing zeros
   s <- sub("\\.$", "", s)                      # strip a now-trailing "."
@@ -24,7 +30,7 @@ format_dec_for_filename <- function(x, digits = 4) {
 
 grou_fit_tag <- function(method, adapt_weights = "mef",
                          lambda_grid = NULL, rho_adapt_grid = NULL,
-                         sampling_freq, B, n.obs) {
+                         sampling_freq, B, n.obs, scale_by_n = FALSE) {
   # File-name tag of one fit configuration of the MC study. Shared by cGrOU_fit.R (which saves
   # <tag>.rds) and cGrOU_plot.R (which loads it), so the two can never disagree on the name.
   #
@@ -34,6 +40,9 @@ grou_fit_tag <- function(method, adapt_weights = "mef",
   #   *sampling_freq*  : sampling frequency on the simulation grid (e.g. 1/1000)
   #   *B*              : number of replicates fitted
   #   *n.obs*          : number of observations used in each fit
+  #   *scale_by_n*     : TRUE if lambda is on the scale of the averaged estimating function
+  #                      (see cal_mef_admm()); adds "_nscaled", so that such fits are never
+  #                      mixed up with fits where lambda is on the original scale
   #
   # e.g. "D1000_rep10_nobs5000_CALcv_wMEF_lam0p1-10_rho0p5-2"
 
@@ -53,6 +62,7 @@ grou_fit_tag <- function(method, adapt_weights = "mef",
 
   tag <- paste0(base, "_", m, "_", w, "_lam", rng(lambda_grid))
   if (adapt_weights != "none") tag <- paste0(tag, "_rho", rng(rho_adapt_grid))
+  if (isTRUE(scale_by_n)) tag <- paste0(tag, "_nscaled")
   tag
 }
 
@@ -704,6 +714,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
                          maxiter = 100,
                          verbose = FALSE,
                          abstol = 1e-6, reltol = 1e-6,
+                         scale_by_n = FALSE,
                          br = FALSE){
   
   if(br) browser()
@@ -719,7 +730,26 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
   #  * vec.r *     [ n.nodes^2 x 1 ]     vector of parameter shift; default is zero
   #  * Delta *     scalar                time step size = 1 / sampling freq
   #  * lambda *    scalar                L1 penalty strength on R %*% gamma (>= 0)
-  #  * rho *       scalar                ADMM penalty parameter
+  #  * scale_by_n * logical              scale on which lambda is given.
+  #                                      FALSE (default): the criterion is
+  #                                        0.5 * ||G_n(gamma)||^2 + lambda * sum(w * |R gamma|),
+  #                                      with G_n = constrained_mef(), a SUM over the nT - 1
+  #                                      transitions, so the same lambda is a weaker penalty
+  #                                      in a longer sample.
+  #                                      TRUE: lambda refers to the AVERAGED estimating
+  #                                      function G_n / (nT - 1):
+  #                                        0.5 * ||G_n(gamma) / (nT - 1)||^2 + lambda * sum(w * |R gamma|).
+  #                                      Multiplying this by (nT - 1)^2 gives the first form
+  #                                      with lambda * (nT - 1)^2, so this is what the algorithm
+  #                                      uses: same estimator, only lambda is relabelled so
+  #                                      that one grid is comparable across sample sizes
+  #                                      (and across the folds of cv_cal_mef()).
+  #  * rho *       scalar or "auto"      initial ADMM penalty parameter. It does not change
+  #                                      the solution, only how fast the iterations reach it.
+  #                                      "auto": sum(J^2) / sum(R^2) at the starting value,
+  #                                      i.e. trace(J'J) / trace(R'R), which puts the two
+  #                                      terms of the gamma-update system J'J + rho * R'R on
+  #                                      the same scale whatever nT, Delta and d are.
   #  * fit_adapt * FALSE, TRUE, or       FALSE: no adaptive weighting (w_diag = I).
   #                [ n.nodes^2 x 1 ]     TRUE: adaptive weights are estimated from Y via an
   #                vector                unconstrained (Gauss-Newton) fit, then rho_adapt is
@@ -808,6 +838,16 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
   resids      <- matrix(NA, nrow = q, ncol = maxiter)
   z           <- rep(0, d^2)
   u           <- rep(0, d^2)
+
+  # lambda on the scale the algorithm works on (see scale_by_n above)
+  lambda_used <- if (isTRUE(scale_by_n)) lambda * (nT - 1)^2 else lambda
+
+  # initial ADMM penalty
+  if (identical(rho, "auto")) {
+    J_0 <- compute_jac_mat(gamma, Y, Delta, R, R_sparse = R_sparse)
+    rho <- sum(J_0^2) / sum(R^2)
+    if (!is.finite(rho) || rho <= 0) rho <- 1
+  }
   
   if(gamma_update_eigen_lhs)
     lhs_eig_val <- matrix(NA, nrow = q, ncol = maxiter)
@@ -875,7 +915,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
     
     
     # z-update: MODIFIED for D x >= 0 constraint
-    z <- pmax(R %*% gamma + u_k - lambda / rho * weights, 0)
+    z <- pmax(R %*% gamma + u_k - lambda_used / rho * weights, 0)
     
     # u-update (dual)
     u <- u_k + R %*% gamma - z
@@ -919,7 +959,8 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
               gamma.hist = gamma.hist, lhs_eig_val = lhs_eig_val,
               J = J_k, Jk_eig_val = Jk_eig_val, resids = resids,
               r_norm = r_norm, s_norm = s_norm,
-              rho_admm_history = rho_admm_history))
+              rho_admm_history = rho_admm_history,
+              lambda_used = lambda_used))
 }
 
 

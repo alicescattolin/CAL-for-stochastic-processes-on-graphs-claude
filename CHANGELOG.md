@@ -7,6 +7,38 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-05
 
+### 9. `lambda` on the scale of the averaged estimating function (`scale_by_n`); automatic initial `rho_admm`
+
+Files: `functions/GrOU_functions_reorganized.R` (`cal_mef_admm()`, `grou_fit_tag()`, `format_dec_for_filename()`), `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_fit.R`, `cGrOU_plot.R`
+
+**`scale_by_n`** (new argument of `cal_mef_admm()`, default `FALSE`; set to `TRUE` in main)
+
+- The estimating function `G_n` is a sum over the `n - 1` transitions, so in `0.5 ||G_n||^2 + lambda * penalty` the same `lambda` is a weaker penalty in a longer sample.
+- With `scale_by_n = TRUE`, `lambda` refers to the averaged function `G_n / (n - 1)`. Since `0.5 ||G_n/(n-1)||^2 + lambda * penalty` times `(n-1)^2` is the original criterion with `lambda * (n-1)^2`, the function simply uses `lambda * (n-1)^2`. **Same estimator, only `lambda` is relabelled** (checked: identical `z` and number of iterations).
+- Effect: one grid means the same for every `n.obs.stima`, and inside `cv_cal_mef()` for every fold. Before, CV chose `lambda` on training blocks of 50 to 90% of the sample and applied it to the full sample, where it was up to 4 times weaker.
+- The value actually used is returned as `lambda_used`.
+
+**Main settings changed**
+
+| Setting | Before | Now |
+|---|---|---|
+| `scale_by_n` | (did not exist) | `TRUE` |
+| `lambda_grid` | `10^seq(-1, 1, length.out = 5)` | `10^seq(-7, -5, length.out = 5)` |
+| `rho_admm` | `1` | `"auto"` |
+
+The new grid equals the old one at `n.obs.stima = 1000` (0.1 to 10 on the summed scale) and moves up with n: 2.5 to 250 at 5000, 10 to 1000 at 10000. To reproduce the first runs: `scale_by_n <- FALSE`, the old grid, `rho_admm <- 1`.
+
+**File names**: fits with `scale_by_n = TRUE` end in `_nscaled`, e.g. `D1000_rep10_nobs1000_CALcv_wMEF_lam1em07-1em05_rho0p5-2_nscaled`. Very small numbers are written in scientific form (`1e-07` → `1em07`); before they would all have been written as `0`.
+
+**`rho_admm = "auto"`** (new option of `cal_mef_admm()`)
+
+- `rho` does not change the solution, only the speed. `"auto"` starts from `trace(J'J) / trace(R'R)` at the starting value, which puts the two terms of the gamma-update system `J'J + rho R'R` on the same scale whatever n, `Delta` and d. The doubling/halving rule then continues as before.
+- Why: the value where `rho` settles grows roughly like n^2 (about 30 to 130 at n = 1000, 5 000 to 70 000 at n = 10000), so a fixed start of 1 needs more and more doublings.
+- Measured on replicate 1, n = 1000, the 15 fits of the grid: 179 s with `"auto"`, 256 s with `rho_admm = 1`, same sparsity patterns up to 1 or 2 entries in the slowest fits.
+- The automatic start is 10 to 60 times above where `rho` settles; it is not tuned further.
+
+**Timings with the new settings** (replicate 1, 15 fits of the grid on the full sample, one core of Claude's workspace): 179 s at n = 1000, 363 s at 5000, 511 s at 10000. Five of the 45 fits stop at `maxiter.cal = 1000`, all with strong penalties (near-empty graphs), and in some of the slow fits `rho` still changes after iteration 400.
+
 ### 8. New fit method `"cal_bic"`: (lambda, rho_adapt) selected by BIC
 
 Files: `functions/GrOU_functions_reorganized.R` (new `cal_df()`, `cgrou_bic()`, `bic_cal_mef()`; `grou_fit_tag()`), `simulation_scripts/GrOU/cGrOU_fit.R`, `cGrOU_main.R`, `cGrOU_plot.R`

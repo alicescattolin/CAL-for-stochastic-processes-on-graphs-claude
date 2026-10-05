@@ -43,12 +43,15 @@ if (!exists("rho_adapt_grid")) rho_adapt_grid <- c(0.5, 1, 2)
 if (!exists("Bstima"))         Bstima         <- sampling_info$B
 if (!exists("n.obs.stima"))    n.obs.stima    <- n.obs
 
+if (!exists("scale_by_n"))     scale_by_n     <- FALSE
+
 if (!exists("plots_per_grid_point")) plots_per_grid_point <- TRUE
 
 fit_tag <- grou_fit_tag(fit_method, adapt_weights,
                         sort(unique(lambda_grid)),
                         if (adapt_weights == "none") 1 else sort(unique(rho_adapt_grid)),
-                        sampling_freq = sampling_freq_on_sim, B = Bstima, n.obs = n.obs.stima)
+                        sampling_freq = sampling_freq_on_sim, B = Bstima, n.obs = n.obs.stima,
+                        scale_by_n = (fit_method != "mef") && scale_by_n)
 
 ## load fit
 fit_res <- readRDS(file.path(out_path, paste0(fit_tag, ".rds")))
