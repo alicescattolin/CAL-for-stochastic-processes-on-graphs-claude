@@ -1,6 +1,6 @@
 # fit of constrained GrOU --- Monte Carlo replicates
 #
-# Three estimators, chosen with `fit_method` (set in cGrOU_main.R):
+# Four estimators, chosen with `fit_method` (set in cGrOU_main.R):
 #
 #   "mef"       (a) unpenalised constrained MEF estimator       mef_gauss_newton()
 #   "cal_grid"  (b) penalised estimator on the full sample for every
@@ -8,8 +8,10 @@
 #   "cal_cv"    (c) penalised estimator, (lambda, rho_adapt) chosen by
 #                   cross-validation, then refit on the full sample
 #                                                               cv_cal_mef() + cal_mef_admm()
+#   "cal_bic"   (d) penalised estimator, (lambda, rho_adapt) chosen by BIC
+#                   on the full sample                          bic_cal_mef()
 #
-# For (b) and (c), `adapt_weights` sets the penalty weights:
+# For (b), (c) and (d), `adapt_weights` sets the penalty weights:
 #   "mef"     first-stage unpenalised fit   (constrained adaptive lasso, CAL)
 #   "gamma0"  true parameter                (oracle CAL)
 #   "none"    no weights, fit_adapt = FALSE (plain constrained lasso)
@@ -62,12 +64,12 @@ if (Bstima > length(y_sampled))
        length(y_sampled), ").")
 
 ## estimator
-if (!exists("fit_method"))     fit_method     <- "cal_cv"   # "mef", "cal_grid", "cal_cv"
+if (!exists("fit_method"))     fit_method     <- "cal_cv"   # "mef", "cal_grid", "cal_cv", "cal_bic"
 if (!exists("adapt_weights"))  adapt_weights  <- "mef"      # "mef", "gamma0", "none"
 if (!exists("lambda_grid"))    lambda_grid    <- 10^(seq(-1, 1, length.out = 5))
 if (!exists("rho_adapt_grid")) rho_adapt_grid <- c(0.5, 1, 2)
 
-fit_method    <- match.arg(fit_method,    c("mef", "cal_grid", "cal_cv"))
+fit_method    <- match.arg(fit_method,    c("mef", "cal_grid", "cal_cv", "cal_bic"))
 adapt_weights <- match.arg(adapt_weights, c("mef", "gamma0", "none"))
 
 ## algorithm
@@ -287,6 +289,63 @@ if (fit_method == "cal_cv") {
 }
 
 
+## (d) CAL, (lambda, rho_adapt) selected by BIC --------------------------------
+# Constrained (Adaptive) LASSO. Every (lambda, rho_adapt) of the grid is fitted once on the
+# full sample and the pair with the smallest BIC is kept (see bic_cal_mef() / cgrou_bic()):
+#   BIC = N log(RSS / N) + df log(N),   N = d (n.obs.stima - 1),
+#   RSS = sum of squared one-step-ahead prediction errors,
+#   df  = free parameters left by the zero pattern of the estimate, cal_df().
+# No refit: the selected fit is the one that was scored. If G = 1 there is nothing to select.
+
+if (fit_method == "cal_bic") {
+
+  if (G > 1)
+    cat(sprintf("\n Begin to fit the penalised estimator - BIC over %d lambda x %d rho_adapt, weights: %s \n",
+                length(lambda_grid.fit), length(rho_adapt_grid.fit), adapt_weights))
+  else
+    cat(sprintf("\n Begin to fit the penalised estimator - one (lambda, rho_adapt) only: BIC selection skipped, weights: %s \n",
+                adapt_weights))
+
+  fit_fun <- function(i) {
+    Y_i <- y_sampled[[i]][, 1:n.obs.stima, drop = FALSE]
+
+    tryCatch({
+      if (G > 1) {
+        bic_res <- bic_cal_mef(Y_i, R, lambda_grid.fit, rho_adapt_grid.fit,
+                               Delta = sampled_interval, fit_adapt = fit_adapt_arg,
+                               rho = rho_admm,
+                               damping = 0, maxiter = maxiter.cal, maxiter.mef = maxiter.mef,
+                               abstol = abstol.cal, reltol = reltol.cal,
+                               verbose = FALSE)
+        final_fit <- bic_res$best_fit
+        bic_res$best_fit <- NULL          # stored once, as `fit`
+      } else {
+        final_fit <- cal_mef_admm(Y_i, R, RtR = RtR, R_sparse = R_sparse, Delta = sampled_interval,
+                                  lambda = grid$lambda[1],
+                                  fit_adapt = fit_adapt_arg, rho_adapt = grid$rho_adapt[1],
+                                  rho = rho_admm,
+                                  damping = 0, maxiter = maxiter.cal, maxiter.mef = maxiter.mef,
+                                  abstol = abstol.cal, reltol = reltol.cal)
+        bic_res <- list(best_lambda = grid$lambda[1], best_rho_adapt = grid$rho_adapt[1],
+                        selection_skipped = TRUE)
+      }
+
+      list(bic = bic_res, fit = slim_fit(final_fit))
+    },
+    error = function(e)
+      list(bic = list(best_lambda = NA_real_, best_rho_adapt = NA_real_), fit = failed_fit(e)))
+  }
+
+  extract_fun <- function(fit_obj) {
+    list(best_lambda    = fit_obj$bic$best_lambda,
+         best_rho_adapt = fit_obj$bic$best_rho_adapt,
+         gamma          = as.numeric(fit_obj$fit$gamma),
+         z              = as.numeric(fit_obj$fit$z),
+         niter          = as.numeric(fit_obj$fit$niter))
+  }
+}
+
+
 ## run over the replicates ---------------------------------------------------
 
 # progress: a bar in an interactive session; in a batch job one line per finished
@@ -383,7 +442,7 @@ if (fit_method == "cal_grid") {
   fit_res$niter    <- t(matrix(res$params$niter, nrow = G, ncol = Bstima))       # Bstima x G
 }
 
-if (fit_method == "cal_cv") {
+if (fit_method %in% c("cal_cv", "cal_bic")) {
   fit_res$grid           <- grid
   fit_res$best_lambda    <- as.numeric(res$params$best_lambda)     # Bstima -- selected lambda per replicate
   fit_res$best_rho_adapt <- as.numeric(res$params$best_rho_adapt)  # Bstima -- selected rho_adapt per replicate

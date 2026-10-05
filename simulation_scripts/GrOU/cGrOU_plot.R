@@ -1,9 +1,10 @@
 # summary tables and plots of constrained GrOU fits --- Monte Carlo replicates
 #
 # Reads <out_path>/<fit_tag>.rds written by cGrOU_fit.R and works for the three
-# fit methods ("mef", "cal_grid", "cal_cv"). Writes
+# fit methods ("mef", "cal_grid", "cal_cv", "cal_bic"). Writes
 #   <out_path>/<fit_tag>_summary.csv          one row per fit configuration
-#   <out_path>/<fit_tag>_selected.csv         "cal_cv": selected (lambda, rho_adapt)
+#   <out_path>/<fit_tag>_selected.csv         "cal_cv", "cal_bic": selected (lambda, rho_adapt)
+#   <out_path>/<fit_tag>_bic.csv              "cal_bic": BIC and degrees of freedom over the grid
 #   <out_path>/plots/<fit_tag>_*.pdf
 
 library(here)
@@ -61,7 +62,7 @@ cat("\n ================ results: ", fit_tag, " ================\n")
 
 # common layout -------------------------------------------------------------
 # estimates as arrays [ . x Bstima x G ], G = number of fit configurations:
-#   "mef", "cal_cv" : G = 1
+#   "mef", "cal_cv", "cal_bic" : G = 1
 #   "cal_grid"      : G = number of (lambda, rho_adapt) values
 
 gammahat_arr <- fit_res$gammahat
@@ -95,9 +96,11 @@ point_tag <- function(g) {
 method_label <- switch(fit_method,
                        mef      = "cMEF",
                        cal_grid = ,
-                       cal_cv   = switch(adapt_weights, mef = "CAL", gamma0 = "CAL (oracle weights)",
+                       cal_cv   = ,
+                       cal_bic  = switch(adapt_weights, mef = "CAL", gamma0 = "CAL (oracle weights)",
                                          none = "constrained lasso"))
-if (fit_method == "cal_cv") method_label <- paste(method_label, "- CV")
+if (fit_method == "cal_cv")  method_label <- paste(method_label, "- CV")
+if (fit_method == "cal_bic") method_label <- paste(method_label, "- BIC")
 
 
 # one fit configuration at a time ---------------------------------------------
@@ -207,15 +210,16 @@ write.csv(summary_tab, file.path(out_path, paste0(fit_tag, "_summary.csv")), row
 ### avg time ---------------------------------------------------
 cat("\n Average elapsed time per replicate (sec): ", round(fit_res$time_avg, 2),
     if (fit_method == "cal_grid" && G > 1) paste0(" (whole grid, ", G, " fits)"),
-    if (fit_method == "cal_cv") " (CV + final fit)", "\n")
+    if (fit_method == "cal_cv")  " (CV + final fit)",
+    if (fit_method == "cal_bic") " (whole grid)", "\n")
 
 n_failed <- sum(is.na(niter_mat))
 if (n_failed > 0) cat("\n Failed fits (stored as NA): ", n_failed, "\n")
 
 
-# selected lambda and rho ("cal_cv") ------------------------------------------
+# selected lambda and rho ("cal_cv", "cal_bic") ---------------------------------
 
-if (fit_method == "cal_cv") {
+if (fit_method %in% c("cal_cv", "cal_bic")) {
   selected <- list(lambda = fit_res$best_lambda)
   if (adapt_weights != "none") selected$rho_adapt <- fit_res$best_rho_adapt
   selected_tab <- as.data.frame(table(selected), responseName = "n.rep", stringsAsFactors = FALSE)
@@ -223,6 +227,44 @@ if (fit_method == "cal_cv") {
   cat("\n Selected (lambda, rho_adapt) across replicates:\n")
   print(selected_tab, row.names = FALSE)
   write.csv(selected_tab, file.path(out_path, paste0(fit_tag, "_selected.csv")), row.names = FALSE)
+}
+
+
+# BIC over the grid ("cal_bic") -------------------------------------------------
+# one row per (lambda, rho_adapt), averaged over the replicates:
+#   delta.bic  : BIC minus the smallest BIC of the same replicate (0 = selected)
+#   df         : degrees of freedom, cal_df()  (true model: cal_df(c(Q), R))
+#   n.selected : number of replicates in which this pair was selected
+
+if (fit_method == "cal_bic") {
+  bic_list <- lapply(fit_res$fits, function(x) x$bic$summary)
+  bic_list <- bic_list[!vapply(bic_list, is.null, logical(1))]
+
+  if (length(bic_list) > 0) {
+    bic_all <- do.call(rbind, lapply(bic_list, function(s) {
+      s$delta.bic <- s$bic - min(s$bic, na.rm = TRUE)
+      s$selected  <- seq_len(nrow(s)) == which.min(s$bic)
+      s
+    }))
+    bic_tab <- do.call(rbind, lapply(split(bic_all, list(bic_all$lambda, bic_all$rho_adapt), drop = TRUE),
+                                     function(s) data.frame(
+                                       lambda         = s$lambda[1],
+                                       rho_adapt      = s$rho_adapt[1],
+                                       n.selected     = sum(s$selected),
+                                       mean.delta.bic = mean(s$delta.bic, na.rm = TRUE),
+                                       mean.df        = mean(s$df, na.rm = TRUE),
+                                       mean.n.zero    = mean(s$n_zero, na.rm = TRUE),
+                                       mean.sigma2hat = mean(s$sigma2hat, na.rm = TRUE),
+                                       prop.converged = mean(s$converged, na.rm = TRUE))))
+    bic_tab <- bic_tab[order(bic_tab$rho_adapt, bic_tab$lambda), ]
+    rownames(bic_tab) <- NULL
+    if (adapt_weights == "none") bic_tab$rho_adapt <- NULL
+
+    cat("\n BIC over the grid, averaged over replicates (true model: df = ", cal_df(c(Q), R),
+        ", zeros = ", sum(Q == 0), "):\n", sep = "")
+    print(bic_tab, digits = 4, row.names = FALSE)
+    write.csv(bic_tab, file.path(out_path, paste0(fit_tag, "_bic.csv")), row.names = FALSE)
+  }
 }
 
 

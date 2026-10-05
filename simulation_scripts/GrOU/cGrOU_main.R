@@ -170,8 +170,12 @@ fit_method <- "cal_cv"
 #                   cross-validation, cv_cal_mef(), then refit on the full sample.
 #                   A grid of length 1 is held fixed; if both have length 1 there
 #                   is nothing to select and CV is skipped.
+#   "cal_bic"   (d) penalised estimator with (lambda, rho_adapt) selected by BIC,
+#                   bic_cal_mef(): each pair is fitted once on the full sample and the
+#                   one with the smallest  N log(RSS/N) + df log(N)  is kept.
+#                   About 5 times cheaper than "cal_cv" (no folds, no refit).
 
-adapt_weights <- "mef"            # used by (b) and (c)
+adapt_weights <- "mef"            # used by (b), (c) and (d)
 #   "mef"     adaptive weights from a first-stage unpenalised fit   -> CAL
 #   "gamma0"  adaptive weights from the true parameter              -> oracle CAL
 #   "none"    no adaptive weights (fit_adapt = FALSE)               -> plain lasso;

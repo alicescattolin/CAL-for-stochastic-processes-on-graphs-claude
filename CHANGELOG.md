@@ -5,6 +5,53 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ---
 
+## 2026-10-05
+
+### 8. New fit method `"cal_bic"`: (lambda, rho_adapt) selected by BIC
+
+Files: `functions/GrOU_functions_reorganized.R` (new `cal_df()`, `cgrou_bic()`, `bic_cal_mef()`; `grou_fit_tag()`), `simulation_scripts/GrOU/cGrOU_fit.R`, `cGrOU_main.R`, `cGrOU_plot.R`
+
+**How it works.** For each replicate, every (`lambda`, `rho_adapt`) of the grid is fitted once on the full sample with `cal_mef_admm()` (first-stage fit computed once). Each fit gets
+
+```
+BIC = N * log(RSS / N) + df * log(N)
+```
+
+and the pair with the smallest BIC is kept. There is no data splitting and no refit: the fit that is scored is the fit that is returned. About 5 times cheaper than `"cal_cv"`.
+
+| Term | Definition | Why |
+|---|---|---|
+| `RSS` | sum over t and nodes of `(Y_t - expm(-Delta * Qhat) Y_{t-1})^2`, with `Qhat` built from the sparse estimate `z` | in-sample one-step-ahead prediction error; the same loss CV uses, but on the data the model was fitted to |
+| `N` | `d * (n.obs.stima - 1)` | number of scalar observations entering `RSS` |
+| `N * log(RSS/N)` | | -2 x maximised Gaussian log-likelihood of the transitions with innovation covariance `sigma^2 * I`, constants dropped |
+| `df` | `q - rank(R[zero rows of z, ])` | number of free parameters left once the zeros of `z` are imposed |
+
+- **Degrees of freedom** (`cal_df()`). The d^2 entries of vec(Q) are not free: they are tied by the constraints in `R` (constant diagonal, constant row sums), so only `q` are. Counting the non-zero entries of `z` (what `effective_dof()` does) overstates the number of parameters. `cal_df()` returns the dimension of the set of `gamma` compatible with the zero pattern. Check on the true 20-node Q: 1 common diagonal + 120 off-diagonal non-zeros - 19 row-sum constraints = 102, and `cal_df(c(Q), R)` = 102 (the non-zero count is 140).
+- **Sample size in the penalty**: `log(N)` with `N = d (n - 1)`, as in the existing `grou_sigma2_bic(sigma_method = "trace")`; `cgrou_bic()` gives the same value as that function (checked). Using `log(n - 1)` instead would lower the price per parameter by `log(d)`.
+- **Working assumption**: innovations with covariance `sigma^2 * I`. This is what the simulation uses on the fine grid; after sampling at `Delta = 0.1` it holds only approximately.
+
+**References.** Schwarz (1978), *Ann. Statist.* 6, 461-464 (BIC). Zou, Hastie, Tibshirani (2007), *Ann. Statist.* 35, 2173-2192 (df of the lasso = number of non-zeros). Tibshirani, Taylor (2012), *Ann. Statist.* 40, 1198-1232 (df of the generalized lasso = dimension of the null space of the inactive constraints). Wang, Li, Tsai (2007), *Biometrika* 94, 553-568 (BIC to select the tuning parameter of a penalised estimator). The references are cited from memory; check volume and pages before quoting them.
+
+**Usage.** `fit_method <- "cal_bic"` in main, or `fit_method=cal_bic` on the command line. Works with the three `adapt_weights` options and with single-value grids (nothing to select: fitted directly).
+
+**Outputs.** As for `"cal_cv"` (`<fit_tag>.rds` with `best_lambda`, `best_rho_adapt`, `gammahat`, `kappahat`; `_summary.csv`; `_selected.csv`), plus `<fit_tag>_bic.csv`: per grid point, averaged over replicates, the BIC distance from the selected model, `df`, number of zeros, `sigma2hat`, how often it was selected. The full table per replicate (with `rss` and `df`) is in `fit_res$fits[[i]]$bic$summary`, so other criteria (AIC, Hannan-Quinn) can be computed afterwards without refitting.
+
+**Tested** on 5 nodes (adaptive, plain lasso, single pair, command line) and on replicate 1 of the 20-node data.
+
+**Finding on the 20-node data (replicate 1, grid `10^seq(-1, 1, length.out = 5)` x `c(0.5, 1, 2)`): BIC selects almost empty graphs.**
+
+| `n.obs.stima` | BIC selects | df selected | zeros selected | true df / zeros |
+|---|---|---|---|---|
+| 1000 | lambda 1, rho_adapt 2 | 1 | 367 | 102 / 260 |
+| 10000 | lambda 10, rho_adapt 2 | 7 | 355 | 102 / 260 |
+
+- This is not a grid problem. Evaluated at the **true Q**, the BIC is higher (worse) than at the selected near-empty model, by 953 (n = 1000) and 762 (n = 10000).
+- Reason: the network adds very little to one-step prediction at `Delta = 0.1`. Going from the selected model to the true one improves `N log(RSS/N)` by 0.5 per extra parameter at n = 1000 and 4.2 at n = 10000, while BIC charges `log(N)` = 9.9 and 12.2 per parameter.
+- On the same fits, lighter criteria select: Hannan-Quinn (`2 log log N` = 5.0 per parameter) df 26 at n = 10000; AIC (2 per parameter) df 121, zeros 241 at n = 10000 and df 25 at n = 1000.
+- The gain per parameter grows about linearly in n, so BIC should start to recover the graph only for n well above 10000 at this `Delta` (rough extrapolation: around 30000).
+
+---
+
 ## 2026-10-02
 
 ### 7. Ready for non-interactive runs on a cluster

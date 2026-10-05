@@ -28,7 +28,7 @@ grou_fit_tag <- function(method, adapt_weights = "mef",
   # File-name tag of one fit configuration of the MC study. Shared by cGrOU_fit.R (which saves
   # <tag>.rds) and cGrOU_plot.R (which loads it), so the two can never disagree on the name.
   #
-  #   *method*         : "mef", "cal_grid" or "cal_cv"
+  #   *method*         : "mef", "cal_grid", "cal_cv" or "cal_bic"
   #   *adapt_weights*  : "mef", "gamma0" or "none" (ignored when method == "mef")
   #   *lambda_grid*, *rho_adapt_grid* : grids; only their range enters the tag
   #   *sampling_freq*  : sampling frequency on the simulation grid (e.g. 1/1000)
@@ -46,7 +46,7 @@ grou_fit_tag <- function(method, adapt_weights = "mef",
   base <- paste0("D", round(1 / sampling_freq), "_rep", B, "_nobs", n.obs)
   if (method == "mef") return(paste0(base, "_MEF"))
 
-  m <- switch(method, cal_grid = "CALgrid", cal_cv = "CALcv",
+  m <- switch(method, cal_grid = "CALgrid", cal_cv = "CALcv", cal_bic = "CALbic",
               stop("unknown method: ", method))
   w <- switch(adapt_weights, mef = "wMEF", gamma0 = "wGamma0", none = "lasso",
               stop("unknown adapt_weights: ", adapt_weights))
@@ -1353,6 +1353,175 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
     splits         = splits
   )
 }         
+
+
+# ---- 4b. BIC SELECTION  -----------------------------------
+#    alternative to cross-validation for choosing (lambda, rho_adapt):
+#    every candidate is fitted ONCE on the full sample and scored by
+#
+#        BIC = N * log(RSS / N) + df * log(N)
+#
+#    RSS : residual sum of squares of the one-step-ahead predictions
+#          Y_t - expm(-Delta * Qhat) Y_{t-1}, with Qhat built from the sparse estimate z
+#    N   : d * (nT - 1), number of scalar observations entering RSS
+#    df  : number of free parameters left once the zeros of z are imposed, see cal_df()
+#
+#    The first term is -2 x the maximised Gaussian log-likelihood of the transitions with
+#    innovation covariance sigma^2 * I (sigma^2 profiled out, constants dropped).
+
+cal_df <- function(z, R, tol = 1e-8) {
+  #   *z*    : [ d^2 x 1 ]  vector    sparse estimate of vec(Q) (the `z` of cal_mef_admm())
+  #   *R*    : [ d^2 x q ]  matrix    matrix of parameter constraints, vec(Q) = R gamma
+  #   *tol*  : scalar                 an entry with abs(z) <= tol counts as zero
+  #
+  # OUTPUT
+  #   scalar: degrees of freedom of the fit = dimension of the set of gamma that satisfy the
+  #   zero pattern of z, { gamma : (R gamma)_j = 0 for every j with z_j = 0 }
+  #                      = q - rank(R[zero rows, ]).
+  #
+  #   This is the degrees of freedom of the generalized lasso (Tibshirani & Taylor, 2012,
+  #   "Degrees of freedom in lasso problems", Ann. Statist.), which for an ordinary lasso
+  #   reduces to the number of non-zero coefficients (Zou, Hastie & Tibshirani, 2007).
+  #   It differs from effective_dof(), which counts the non-zero entries of z: the d^2
+  #   entries of vec(Q) are tied by the constraints in R (only q of them are free), so the
+  #   number of non-zero entries overstates the number of free parameters.
+
+  zero <- abs(as.numeric(z)) <= tol
+  q <- ncol(R)
+  if (!any(zero)) return(q)
+  q - qr(R[zero, , drop = FALSE])$rank
+}
+
+
+cgrou_bic <- function(z, Y, Delta, R, vec.r = 0, tol = 1e-8) {
+  #   *z*      : [ d^2 x 1 ]  vector    sparse estimate (the `z` of cal_mef_admm())
+  #   *Y*      : [ d x nT ]   matrix    observed time series the model was fitted on
+  #   *Delta*  : scalar                 time step size = 1 / sampling freq
+  #   *R*      : [ d^2 x q ]  matrix    matrix of parameter constraints
+  #   *vec.r*  : 0 or [ d^2 x 1 ]       vector of parameter shift
+  #   *tol*    : scalar                 threshold for a zero entry of z
+  #
+  # OUTPUT
+  #   list(bic, rss, sigma2hat, df, N, n_zero) -- in-sample BIC of the fit, see the header of
+  #   this section. Same formula as grou_sigma2_bic(..., sigma_method = "trace"), with the
+  #   prediction computed from z (not gamma) and df from cal_df().
+
+  d  <- nrow(Y)
+  nT <- ncol(Y)
+
+  Q   <- matrix(as.numeric(z) + vec.r, nrow = d)
+  phi <- expm(- Delta * Q) %>% as.matrix()
+
+  resid <- Y[, -1, drop = FALSE] - phi %*% Y[, -nT, drop = FALSE]
+  rss   <- sum(resid^2)
+
+  N  <- d * (nT - 1)
+  df <- cal_df(z, R, tol = tol)
+  sigma2hat <- rss / N
+
+  list(bic = N * log(sigma2hat) + df * log(N),
+       rss = rss, sigma2hat = sigma2hat, df = df, N = N,
+       n_zero = sum(abs(as.numeric(z)) <= tol))
+}
+
+
+bic_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
+                        vec.r = 0, Delta = 0.1,
+                        rho = 1, fit_adapt = TRUE, weight_eps = 1e-6,
+                        damping = 0, maxiter = 100, maxiter.mef = 100,
+                        abstol = 1e-6, reltol = 1e-6,
+                        tol_zero = 1e-8,
+                        verbose = TRUE, ...) {
+  # Select (lambda, rho_adapt) for cal_mef_admm() by BIC -- the counterpart of cv_cal_mef().
+  # Every (lambda, rho_adapt) of the grid is fitted once on the WHOLE sample Y; the pair with
+  # the smallest BIC (see cgrou_bic()) is selected. No data splitting and no refit: the fit
+  # that was scored is the fit that is returned.
+  #
+  # Y, R, vec.r, Delta, rho, damping, maxiter, abstol, reltol, ... : passed to cal_mef_admm().
+  # fit_adapt : as in cal_mef_admm(). If TRUE, the first-stage unpenalised fit is computed
+  #   once here and reused for the whole grid.
+  # tol_zero  : threshold below which an entry of z counts as zero (for df).
+  #
+  # Returns a list with:
+  #   lambda_grid, rho_adapt_grid,
+  #   summary (data.frame, one row per (lambda, rho_adapt): bic, rss, sigma2hat, df, n_zero,
+  #     niter, converged),
+  #   best_lambda, best_rho_adapt (minimising bic),
+  #   best_fit (the cal_mef_admm() output at the selected pair),
+  #   gamma_first_stage (if fit_adapt = TRUE), N.
+
+  lambda_grid    <- sort(unique(lambda_grid))
+  rho_adapt_grid <- sort(unique(rho_adapt_grid))
+
+  if (isFALSE(fit_adapt) && length(rho_adapt_grid) > 1)
+    warning("fit_adapt is FALSE -- rho_adapt has no effect on cal_mef_admm() in that case, ",
+            "so every rho_adapt in rho_adapt_grid will give identical results for a given lambda.")
+
+  RtR <- crossprod(R)
+  R_sparse <- if (mean(R != 0) < 0.1) Matrix::Matrix(R, sparse = TRUE) else NULL
+
+  # first-stage fit: does not depend on (lambda, rho_adapt)
+  gamma_first_stage <- NULL
+  if (isTRUE(fit_adapt)) {
+    gamma_first_stage <- as.numeric(mef_gauss_newton(Y, R, RtR = RtR, R_sparse = R_sparse,
+                                                     vec.r = vec.r, Delta = Delta,
+                                                     maxiter = maxiter.mef)$gamma)
+    fit_adapt <- gamma_first_stage
+  }
+
+  grid <- expand.grid(lambda = lambda_grid, rho_adapt = rho_adapt_grid, KEEP.OUT.ATTRS = FALSE)
+  fits <- vector("list", nrow(grid))
+  rows <- vector("list", nrow(grid))
+
+  for (g in seq_len(nrow(grid))) {
+    fit <- tryCatch(
+      cal_mef_admm(Y, R, RtR = RtR, R_sparse = R_sparse, vec.r = vec.r, Delta = Delta,
+                   lambda = grid$lambda[g], rho = rho,
+                   fit_adapt = fit_adapt, rho_adapt = grid$rho_adapt[g], weight_eps = weight_eps,
+                   damping = damping, maxiter = maxiter, abstol = abstol, reltol = reltol, ...),
+      error = function(e) {
+        warning(sprintf("lambda %.4g, rho_adapt %.4g: cal_mef_admm() failed (%s)",
+                        grid$lambda[g], grid$rho_adapt[g], conditionMessage(e)))
+        NULL
+      }
+    )
+
+    if (is.null(fit)) {
+      rows[[g]] <- data.frame(lambda = grid$lambda[g], rho_adapt = grid$rho_adapt[g],
+                              bic = NA_real_, rss = NA_real_, sigma2hat = NA_real_,
+                              df = NA_real_, n_zero = NA_real_, niter = NA_real_, converged = NA)
+    } else {
+      b <- cgrou_bic(fit$z, Y, Delta, R, vec.r = vec.r, tol = tol_zero)
+      fits[[g]] <- fit
+      rows[[g]] <- data.frame(lambda = grid$lambda[g], rho_adapt = grid$rho_adapt[g],
+                              bic = b$bic, rss = b$rss, sigma2hat = b$sigma2hat,
+                              df = b$df, n_zero = b$n_zero,
+                              niter = fit$niter, converged = fit$niter < maxiter)
+    }
+  }
+
+  summary_df <- do.call(rbind, rows)
+  if (all(is.na(summary_df$bic)))
+    stop("cal_mef_admm() failed for every (lambda, rho_adapt) of the grid.")
+
+  best_idx <- which.min(summary_df$bic)
+
+  if (verbose)
+    cat(sprintf("\nbest: lambda = %.4g, rho_adapt = %.4g (BIC = %.6g, df = %d)\n",
+                summary_df$lambda[best_idx], summary_df$rho_adapt[best_idx],
+                summary_df$bic[best_idx], summary_df$df[best_idx]))
+
+  list(
+    lambda_grid       = lambda_grid,
+    rho_adapt_grid    = rho_adapt_grid,
+    summary           = summary_df,
+    best_lambda       = summary_df$lambda[best_idx],
+    best_rho_adapt    = summary_df$rho_adapt[best_idx],
+    best_fit          = fits[[best_idx]],
+    gamma_first_stage = gamma_first_stage,
+    N                 = nrow(Y) * (ncol(Y) - 1)
+  )
+}
 
 
 # ---- 5. GENERIC MC-fit RUNNER ----------------------------------------------
