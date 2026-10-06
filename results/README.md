@@ -14,3 +14,13 @@ results/GrOU/W<d>/Tsec<Tsec>/
 ├── <fit_tag>_summary.csv           # summary table
 └── plots/<fit_tag>_*.pdf
 ```
+
+Written by `simulation_scripts/GrOU/cGrOU_compare.R`:
+
+```
+results/GrOU/
+├── fit_comparison.csv              # one row per fit, across networks, Delta and sample sizes
+├── fit_comparison.md               # same table in Markdown, rounded
+├── fit_comparison_lambda_rate_<mean|mode>.csv  # one selected lambda and rho_adapt per fit (numbers of the plots)
+└── plots/fit_comparison_*.pdf      # selected lambda against n.obs.stima
+```

@@ -7,6 +7,68 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-06
 
+### 16. Comparison table across fits and plots of the selected lambda against n (`cGrOU_compare.R`); fits now store `parallel`, workers and total elapsed time
+
+Files: new `simulation_scripts/GrOU/cGrOU_compare.R`, `simulation_scripts/GrOU/cGrOU_fit.R`, `README.md`, `results/README.md`.
+
+**New script `cGrOU_compare.R`**
+
+Reads the saved fits `<fit_tag>.rds` (any method, network, `Delta`, sample size) and writes one table with one row per fit, in `results/GrOU/fit_comparison.csv` (numbers not rounded) and `fit_comparison.md` (rounded, Markdown).
+
+| Column | Content |
+|---|---|
+| `graph`, `Delta`, `fit`, `n.rep` | results folder, sampling interval, fit tag without the `D.._rep.._nobs..` prefix, replicates with a valid fit |
+| `n.obs.stima` | observations used in the fit |
+| `min_train`, `k step`, `n folds` | cross-validation (`cal_cv` only; empty when CV is skipped) |
+| `lambda`, `rho_adapt` | table of the values selected across the replicates, as `value (number of replicates)`; `cal_grid`: the fixed value, one row per pair |
+| `bias theta1 (scaled)`, `bias theta2 (scaled)` | `sqrt(n.obs.stima) * mean(thetahat - theta0)`; theta1 = network effect, theta2 = momentum effect |
+| `prop.true.zeroes`, `prop.true.supp` | average share of the true zeros of Q estimated as zero, and of the true non-zeros estimated as non-zero (`prop.zeros.found`, `prop.support.kept` of `*_summary.csv`) |
+| `n.iter.avg` | average number of iterations |
+| `n.time.avg` | average elapsed time per replicate, in seconds |
+| `parallel` | replicates fitted in parallel, with the number of workers |
+| `total elapsed time` | wall-clock time of `cGrOU_fit.R`, in minutes |
+
+- Settings at the top of the script: `compare_paths` (folders; `NULL` = every `results/GrOU/W*/Tsec*`), `compare_pattern` and `compare_exclude` (regular expressions on the file name), `compare_out`, `compare_name`.
+- Only files named `D.._rep.._nobs.._*.rds` are read, so the sampled series and the fine-grid paths (15 GB) are never opened.
+- The numbers are computed with the functions used by `cGrOU_plot.R` (`mat_to_par()`, `support_recovery_rates()`), on the replicates with a valid fit.
+
+**Plots of the selected lambda against the sample size (same script)**
+
+For the `cal_cv` and `cal_bic` fits, one line per fit, x axis = `n.obs.stima`, one panel per (network, `Delta`):
+
+| File | y axis |
+|---|---|
+| `results/GrOU/plots/fit_comparison_sqrt_n_lambda_<rate_stat>.pdf` | `sqrt(n) * lambda` |
+| `results/GrOU/plots/fit_comparison_n_rho_lambda_<rate_stat>.pdf` | `n^((1 + rho_adapt) / 2) * lambda` |
+| `results/GrOU/fit_comparison_lambda_rate_<rate_stat>.csv` | the plotted numbers |
+
+- `n = n.obs.stima`; `lambda` and `rho_adapt` are one value per fit, chosen with the new setting `rate_stat`:
+  - `"mean"`: mean over the replicates of the selected values.
+  - `"mode"` (now set): the value selected in most replicates, for `lambda` and `rho_adapt` separately. If several values are selected equally often, their mean is used; these fits are listed in the console and in the columns `lambda.n.tied`, `rho_adapt.n.tied` of the csv.
+  - The file names end in `_mean` or `_mode`, so the two versions do not overwrite each other.
+- New setting `lambda_scale`:
+  - `"summed"` (default): lambda on the unnormalised criterion. A lambda selected with `scale_by_n = TRUE` is multiplied by the factor that `cal_mef_admm()` applies to it: `(n.obs.stima - 1)` with `step_control = TRUE`, `(n.obs.stima - 1)^2` with `step_control = FALSE`.
+  - `"averaged"`: lambda on the averaged criterion. A lambda selected with `scale_by_n = FALSE` is divided by the same factor.
+- New setting `rate_log_axes` (default `TRUE`): log10 scale on both axes, so that a power of n is a straight line.
+- New setting `rate_graphs`: networks shown in the plots (`NULL` = all). Now set to `"W20_sparse"`; the table still contains every network.
+- The table (`fit_comparison.csv`, `.md`) is unchanged: it shows lambda as it was selected.
+- TO DO: decide which scale of lambda the conditions on `sqrt(n) * lambda` and `n^((1 + rho_adapt) / 2) * lambda` refer to. If they are stated for the averaged criterion, use `lambda_scale <- "averaged"`.
+
+**`cGrOU_fit.R`: four new fields in `meta`**
+
+- `parallel`, `n_workers` (1 if not parallel), `elapsed_total` (seconds, from the start of `cGrOU_fit.R` to the end of the fits), `resumed` (`TRUE` if the call continued from a checkpoint).
+- Nothing else in the fit changes.
+- Fits saved before this entry do not have these fields: `parallel` and `total elapsed time` are empty for them in the table.
+- For a resumed fit `elapsed_total` covers the last call only, so the table leaves `total elapsed time` empty.
+
+**Checks done**
+
+- On the 21 fits in `results/` (R 4.3.3): scaled bias, `prop.true.zeroes`, `prop.true.supp` and `n.iter.avg` agree with the `*_summary.csv` files, and the selected values with `*_selected.csv`.
+- Plots: the mean lambda on the summed scale equals the mean of `lambda_used` saved in the fits (the 9 fits with `scale_by_n = TRUE`). Both values of `lambda_scale` and of `rate_stat`, linear axes, and a selection without `cal_cv` / `cal_bic` fits (no plot) were run.
+- `rate_stat = "mode"` on `W20_sparse`: the most selected values agree with the table. One tie: n = 10000, `lambda` 1e-05 and 3.2e-05 are both selected in 4 replicates of 10.
+- New `meta` fields on a small setting (5 nodes, 4 replicates): `cal_cv`, `cal_bic`, `cal_grid`, `mef`, plain lasso, single (lambda, rho_adapt), parallel and sequential, and a run interrupted and resumed.
+- The full study (20 nodes) was not run again with the modified `cGrOU_fit.R`.
+
 ### 15. Second network with 20 nodes, sparser (`graph_tag = "sparse"`); main set for the CV run on it
 
 Files: `functions/graph_functions.R` (`rW()`), `simulation_scripts/graph/graph_sim.R`, new `simulation_scripts/graph/W_20nodes_sparse.csv` and `network_20nodes_sparse.pdf`, `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_sim.R`, `cGrOU_fit.R`, `cGrOU_plot.R`.

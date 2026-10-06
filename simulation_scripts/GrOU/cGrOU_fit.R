@@ -408,6 +408,13 @@ fit_signature <- list(
 
 checkpoint_file <- file.path(out_path, paste0(fit_tag, "_checkpoint.rds"))
 
+# does this call continue an interrupted run? Then its elapsed time is not the time of the
+# whole fit (see `elapsed_total` in `meta` below)
+checkpoint_parts <- paste0(sub("\\.rds$", "", checkpoint_file), "_parts")
+resumed <- !restart_fit &&
+  (file.exists(checkpoint_file) ||
+     length(list.files(checkpoint_parts, pattern = "^rep_[0-9]+\\.rds$")) > 0)
+
 res <- progressr::with_progress(
   run_mc_fits(fit_fun, extract_fun,
               B = Bstima,
@@ -436,6 +443,12 @@ meta <- list(
   sampling_freq_on_sim = sampling_freq_on_sim,
   maxiter.mef    = maxiter.mef,
   step_control   = step_control,
+  parallel       = parallel,                      # replicates fitted in parallel
+  n_workers      = if (parallel) as.integer(future::nbrOfWorkers()) else 1L,
+  resumed        = resumed,                       # TRUE: continued from a checkpoint
+  elapsed_total  = as.numeric(difftime(Sys.time(), script_t0, units = "secs")),
+                                                  # wall-clock time of this script up to here (sec);
+                                                  # if resumed, of this last call only
   date           = Sys.time(),
   session        = sessionInfo()                  # captures package versions
 )

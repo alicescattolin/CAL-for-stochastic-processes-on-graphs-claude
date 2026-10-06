@@ -9,7 +9,7 @@ functions.
 | Folder | Content |
 |---|---|
 | `functions/` | R functions: GrOU model, CAL/ADMM, CV, plots |
-| `simulation_scripts/GrOU/` | Monte Carlo study: `cGrOU_main.R` calls `cGrOU_sim.R`, `cGrOU_fit.R`, `cGrOU_plot.R` |
+| `simulation_scripts/GrOU/` | Monte Carlo study: `cGrOU_main.R` calls `cGrOU_sim.R`, `cGrOU_fit.R`, `cGrOU_plot.R`; `cGrOU_compare.R` (run on its own) builds one table across the saved fits |
 | `simulation_scripts/graph/` | Graph generation (`graph_sim.R`) and adjacency matrices `W_*.csv` |
 | `results/` | Outputs (not tracked by git) |
 | `notes/` | Working notes |
