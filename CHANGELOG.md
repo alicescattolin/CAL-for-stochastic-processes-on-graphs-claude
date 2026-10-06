@@ -5,6 +5,45 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ---
 
+## 2026-10-06
+
+### 14. Cross-validation at `Delta = 1`: results of the first run; wider `lambda` grid for n = 1000
+
+Files: `simulation_scripts/GrOU/cGrOU_main.R` (settings and comments only).
+
+**Change in main**
+
+| Setting | Value | Before |
+|---|---|---|
+| `lambda_grid` | `10^(seq(-6, -1.5, length.out = 10))` (adds `1e-2`, `3.2e-2`) | `10^(seq(-6, -2.5, length.out = 8))` |
+| `n.obs.stima.grid` | `1000` | `c(1000, 5000, 10000)` |
+
+The previous values are kept as comments. Result files of the rerun:
+`results/GrOU/W20/Tsec10000/D10000_rep10_nobs1000_CALcv_wMEF_lam1em06-0p0316_rho0p5-2_nscaled_stepctrl.*`
+
+**Why: results of the run with the 8-value grid** (10 replicates, `Delta = 1`, `step_control = TRUE`, `scale_by_n = TRUE`)
+
+Selected (`lambda`, `rho_adapt`), number of replicates:
+
+| n | selected pairs |
+|---|---|
+| 1000 | (3.2e-3, 0.5): 3; (3.2e-3, 1): 4; (3.2e-4, 2): 2; (1e-3, 2): 1 |
+| 5000 | (3.2e-4, 0.5): 5; (1e-4, 1): 4; (1e-3, 0.5): 1 |
+| 10000 | (3.2e-4, 0.5): 9; (3.2e-6, 2): 1 |
+
+Averages over the 10 replicates:
+
+| n | true edges kept (of 120) | true zeros found (of 260) | bias `theta1` | MSE gamma, CAL-CV | MSE gamma, unpenalised |
+|---|---|---|---|---|---|
+| 1000 | 24% | 96% | -0.41 | 0.82 | 1.96 |
+| 5000 | 93% | 81% | -0.03 | 0.18 | 0.35 |
+| 10000 | 98% | 85% | -0.05 | 0.09 | 0.18 |
+
+- n = 5000 and 10000: `lambda` is inside the grid in every replicate.
+- n = 1000: 7 of 10 replicates selected `3.2e-3`, the largest value of the grid; for `rho_adapt = 0.5` the CV error is still decreasing there. Hence the two extra values.
+- The three `rho_adapt` values reach almost the same best CV error, each at a different `lambda`. Gain in prediction error relative to the weakest penalty of the grid, best point per `rho_adapt` (0.5 / 1 / 2): n = 1000: -1.13% / -1.12% / -1.12%; n = 5000: -0.10% / -0.10% / -0.08%; n = 10000: -0.041% / -0.037% / -0.036%. CV therefore hardly identifies `rho_adapt`, while the sparsity of the selected fit depends on it.
+- `rho_adapt = 0.5`, the smallest value of the grid, is selected most often at n = 5000 and 10000.
+
 ## 2026-10-05
 
 ### 13. Settings for the cross-validation run at `Delta = 1` (step control, wider `lambda` grid)

@@ -199,15 +199,21 @@ scale_by_n <- TRUE                # scale on which lambda_grid is given, used by
 #   FALSE  lambda is the penalty on the summed estimating function (as in the first runs):
 #          the same lambda is a weaker penalty in a longer sample.
 
-lambda_grid    <- 10^(seq(-6, -2.5, length.out = 8))  # Delta = 1, step_control = TRUE, scale_by_n = TRUE
-# 1e-6, 3.2e-6, 1e-5, 3.2e-5, 1e-4, 3.2e-4, 1e-3, 3.2e-3 (half a decade apart).
+lambda_grid    <- 10^(seq(-6, -1.5, length.out = 10)) # Delta = 1, step_control = TRUE, scale_by_n = TRUE
+# 1e-6, 3.2e-6, 1e-5, 3.2e-5, 1e-4, 3.2e-4, 1e-3, 3.2e-3, 1e-2, 3.2e-2 (half a decade apart).
+# The last two values are for n.obs.stima = 1000: with the 8-value grid below, CV selected its
+# largest lambda (3.2e-3) in 7 of 10 replicates. At n.obs.stima = 5000 and 10000 the 8-value
+# grid was enough (selected lambda between 3.2e-6 and 1e-3):
+# lambda_grid    <- 10^(seq(-6, -2.5, length.out = 8))
+#
+# How the first 8 values were chosen:
 # Empirical choice, from replicate 1 only:
 #   - the fit goes from almost all edges kept (1e-5) to an empty graph (1e-2) at
 #     n.obs.stima = 1000 and 10000;
 #   - lower end: the BIC selection at n.obs.stima = 10000 stopped at 1e-5, the smallest value
 #     of 10^seq(-5, -3), so 1e-6 and 3.2e-6 are added;
-#   - upper end: at n.obs.stima = 1000 the CV error is smallest at 1e-3 (3.2e-3 and 1e-2 are
-#     worse), so 3.2e-3 is added to keep 1e-3 inside the grid.
+#   - upper end: in a test at n.obs.stima = 1000 with rho_adapt = 1 and 2 the CV error was
+#     smallest at 1e-3, so 3.2e-3 was added (not enough for rho_adapt = 0.5, see above).
 # The same grid is used for every n.obs.stima: check in *_selected.csv that the selected
 # lambda is not at an end of the grid.
 #
@@ -227,8 +233,9 @@ rho_adapt_grid <- c(0.5, 1, 2)
 
 Bstima <- 10                      # number of replicates to fit (<= B)
 
-n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the fit;
+n.obs.stima.grid <- 1000                  # number of observations used in the fit;
                                           # the fit (and plots) are repeated for each value
+# n.obs.stima.grid <- c(1000, 5000, 10000)
 
 
 ## algorithm -----------------------------------------------------------------
