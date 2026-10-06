@@ -7,6 +7,32 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-06
 
+### 17. Main set for 50 replicates on the sparse network
+
+Files: `simulation_scripts/GrOU/cGrOU_main.R` (settings and comments only).
+
+| Setting | Value | Before |
+|---|---|---|
+| `B` | `50` | `10` |
+| `Bstima` | `50` | `10` |
+| `run_sim` | `TRUE` (the 50 paths must be simulated once; a few seconds) | same |
+
+- All other settings are unchanged: `graph_tag = "sparse"`, `Delta = 1`, `fit_method = "cal_cv"`, `step_control = TRUE`, `scale_by_n = TRUE`, `lambda_grid = 10^(seq(-6, -1.5, length.out = 10))`, `rho_adapt_grid = c(0.5, 1, 2)`, `n.obs.stima.grid = c(1000, 5000, 10000)`, 10 workers.
+- New files in `results/GrOU/W20_sparse/Tsec10000/`: data `D10000_rep50_ysampled.rds`, fits `D10000_rep50_nobs<n>_CALcv_wMEF_lam1em06-0p0316_rho0p5-2_nscaled_stepctrl.*`. The 10-replicate files (`rep10`) are not overwritten; `D10000_sampling_info.rds` and `setting_info.RData` are rewritten.
+- The seeds are fixed per replicate, so replicates 1-10 of the new data set are the paths of the 10-replicate one. They are fitted again, because the file names differ.
+
+**Expected duration on the PC (10 workers)**
+
+Times of the 10-replicate run on this network, per replicate, all 10 fitted at the same time:
+
+| n | mean time per replicate |
+|---|---|
+| 1000 | 49 min |
+| 5000 | 48 min |
+| 10000 | 59 min |
+
+The whole 10-replicate run took about 2 h 45 min. With 50 replicates and 10 workers there are 5 such rounds per sample size: about 14 hours in total (about 4.3 h, 4.3 h and 5.1 h). If the run is interrupted, sourcing main again continues from the replicates already done (`restart_fit = FALSE`).
+
 ### 16. Comparison table across fits and plots of the selected lambda against n (`cGrOU_compare.R`); fits now store `parallel`, workers and total elapsed time
 
 Files: new `simulation_scripts/GrOU/cGrOU_compare.R`, `simulation_scripts/GrOU/cGrOU_fit.R`, `README.md`, `results/README.md`.

@@ -66,11 +66,14 @@ apply_cli <- function(settings) {
 # set to FALSE to skip a step (e.g. to refit with another method on the same
 # simulated data, or to redo the plots only)
 
-run_sim  <- TRUE    # TRUE: the paths of the sparse network (graph_tag = "sparse") are not
-                    # simulated yet. The seeds are fixed per replicate, so running it again gives
-                    # the same paths: set it to FALSE after the first run to skip the simulation.
-                    # Already in results/ for the first network (graph_tag = ""):
-                    #   Tsec = 10000, D10000 (Delta = 1)   and   Tsec = 1000, D1000 (Delta = 0.1)
+run_sim  <- TRUE    # TRUE: the 50 paths of the sparse network (B = 50) are not simulated yet;
+                    # it takes a few seconds. The seeds are fixed per replicate, so running it
+                    # again gives the same paths, and replicates 1-10 are the paths of the
+                    # 10-replicate data set. Set it to FALSE after the first run to skip it.
+                    # Already in results/:
+                    #   sparse network (graph_tag = "sparse"): Tsec = 10000, D10000, 10 replicates
+                    #   first network  (graph_tag = "")      : Tsec = 10000, D10000 (Delta = 1)
+                    #                                          and Tsec = 1000, D1000 (Delta = 0.1)
 run_fit  <- TRUE
 run_plot <- TRUE
 
@@ -155,7 +158,7 @@ if (!file.rename(setting_tmp, setting_to_save)) {
 
 # SIMULATION and SAMPLE ------------------------------------------------------
 
-B <- 10                           # number of replicates
+B <- 50                           # number of replicates (data file: D.._rep<B>_ysampled.rds)
 sampling_freq_on_sim <- 1/10000   # sampling frequency on the simulation grid:
                                   # observed Delta = delta / sampling_freq_on_sim
 sim_method <- "sampled"           # "fine_grid": simulate the whole fine grid, then sample it
@@ -245,7 +248,7 @@ rho_adapt_grid <- c(0.5, 1, 2)
 
 ## sample used in the fit ----------------------------------------------------
 
-Bstima <- 10                      # number of replicates to fit (<= B)
+Bstima <- 50                      # number of replicates to fit (<= B)
 
 n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the fit;
                                           # the fit (and plots) are repeated for each value
