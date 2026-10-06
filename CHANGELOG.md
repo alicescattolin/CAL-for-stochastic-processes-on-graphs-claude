@@ -44,6 +44,21 @@ Averages over the 10 replicates:
 - The three `rho_adapt` values reach almost the same best CV error, each at a different `lambda`. Gain in prediction error relative to the weakest penalty of the grid, best point per `rho_adapt` (0.5 / 1 / 2): n = 1000: -1.13% / -1.12% / -1.12%; n = 5000: -0.10% / -0.10% / -0.08%; n = 10000: -0.041% / -0.037% / -0.036%. CV therefore hardly identifies `rho_adapt`, while the sparsity of the selected fit depends on it.
 - `rho_adapt = 0.5`, the smallest value of the grid, is selected most often at n = 5000 and 10000.
 
+**Result of the rerun at n = 1000 with the 10-value grid**
+
+- The selected pairs are exactly the same as with the 8-value grid: (3.2e-3, 0.5): 3; (3.2e-3, 1): 4; (3.2e-4, 2): 2; (1e-3, 2): 1. The summary (bias, MSE, support) is identical.
+- `3.2e-3` is now inside the grid (largest value `3.2e-2`): the CV error increases at `1e-2` and `3.2e-2` for every `rho_adapt`, in every replicate. The selection at n = 1000 is therefore not an effect of the grid.
+
+Gain in prediction error relative to the weakest penalty of the grid (average over replicates and folds):
+
+| `lambda` | `rho_adapt = 0.5` | `rho_adapt = 1` | `rho_adapt = 2` |
+|---|---|---|---|
+| `3.2e-4` | -0.62% | -0.87% | -1.12% |
+| `1e-3` | -0.91% | -1.09% | -1.09% |
+| `3.2e-3` | -1.13% | -1.12% | -1.07% |
+| `1e-2` | -1.01% | -1.00% | -0.98% |
+| `3.2e-2` | -0.46% | -0.42% | -0.33% |
+
 ## 2026-10-05
 
 ### 13. Settings for the cross-validation run at `Delta = 1` (step control, wider `lambda` grid)
