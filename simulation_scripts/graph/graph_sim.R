@@ -9,8 +9,9 @@ library(tidygraph)
 library(ggraph)
 
 source(here::here("functions", "graph_functions.R"))
-# I think there is amistake and the function rW should be the one defined in GVAR_functions.R
-# TO DO: check if it gives the networks for n = 10 and n = 5
+# rW() in graph_functions.R is now the one of GVAR_functions.R: it reproduces the saved
+# W_3nodes.csv, W_5nodes.csv and W_20nodes.csv with the calls below.
+# TO DO: W_10nodes.csv is not reproduced by rW(10, adj = TRUE, sparsity = 80, seed = 1)
 
 
 # simulate W --------------------------------------------------------------
@@ -42,6 +43,24 @@ sparsity = round((n^2)*0.7)
 W <- rW(n=n, adj = TRUE, sparsity = sparsity, seed = 2)
 write.csv(W, file = here("simulation_scripts", "graph", paste0("W_",n,"nodes.csv")),
           row.names = FALSE)
+
+
+## GROU --- unknown W, sparser network with 20 nodes
+# 87.5% zeros instead of 70%: 50 non-zero entries (25 undirected edges) instead of 120, every
+# node has 1 to 4 neighbours and the graph is connected. Same seed as W_20nodes.csv, so its
+# edges are a subset of the edges of that network. After row-normalisation the entries of
+# theta1 * Wbar are 0.5 / (number of neighbours): 0.125 to 0.5 with theta1 = 0.5, against
+# 0.056 to 0.25 for W_20nodes.csv -> the signal sits on fewer, larger entries of Q.
+# Used by cGrOU_main.R with graph_tag <- "sparse".
+n = 20
+sparsity = round((n^2)*0.875)
+W <- rW(n=n, adj = TRUE, sparsity = sparsity, seed = 2)
+rownames(W) <- colnames(W) <- paste0("",1:n)
+stopifnot(all(rowSums(W) > 0))            # no isolated node (row-normalisation needs it)
+write.csv(W, file = here("simulation_scripts", "graph", paste0("W_",n,"nodes_sparse.csv")),
+          row.names = FALSE)
+# plot: run this block, then the ggraph code below, and save it with the commented ggsave()
+# at the end of the script (network_20nodes_sparse.pdf)
 
 
 ## gSVAR
@@ -106,3 +125,11 @@ ggsave(
   height = 7,
   dpi = 300                         # only matters for .png
 )
+
+# sparse 20-node network (W_20nodes_sparse.csv): same plot, saved as
+# ggsave(
+#   filename = here("simulation_scripts", "graph", paste0("network_",n,"nodes_sparse.pdf")),
+#   width = 7,
+#   height = 7,
+#   dpi = 300
+# )

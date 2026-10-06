@@ -66,7 +66,10 @@ apply_cli <- function(settings) {
 # set to FALSE to skip a step (e.g. to refit with another method on the same
 # simulated data, or to redo the plots only)
 
-run_sim  <- FALSE   # the sampled paths for d = 20 are already in results/:
+run_sim  <- TRUE    # TRUE: the paths of the sparse network (graph_tag = "sparse") are not
+                    # simulated yet. The seeds are fixed per replicate, so running it again gives
+                    # the same paths: set it to FALSE after the first run to skip the simulation.
+                    # Already in results/ for the first network (graph_tag = ""):
                     #   Tsec = 10000, D10000 (Delta = 1)   and   Tsec = 1000, D1000 (Delta = 0.1)
 run_fit  <- TRUE
 run_plot <- TRUE
@@ -85,7 +88,15 @@ nT    <- round(Tsec / delta)                      # number of simulated time poi
 
 ## graph  --------------------------------------------------------------------
 d <- 20                                           # number of nodes
-W <- read.csv2(here::here("simulation_scripts", "graph", paste0("W_", d, "nodes.csv")),
+graph_tag <- "sparse"                             # which network with d nodes (graph_sim.R):
+#   ""        W_20nodes.csv         120 non-zero entries, 2 to 9 neighbours per node;
+#                                   off-diagonal entries of Q: 0.056 to 0.25
+#   "sparse"  W_20nodes_sparse.csv   50 non-zero entries, 1 to 4 neighbours per node;
+#                                   off-diagonal entries of Q: 0.125 to 0.5
+# Each network has its own results folder: results/GrOU/W20/ and results/GrOU/W20_sparse/
+graph_name <- paste0(d, if (nzchar(graph_tag)) paste0("_", graph_tag))
+W <- read.csv2(here::here("simulation_scripts", "graph",
+                          paste0("W_", d, "nodes", if (nzchar(graph_tag)) paste0("_", graph_tag), ".csv")),
                sep = ",", dec = ".")
 W <- as.matrix(W)
 
@@ -120,7 +131,7 @@ sigmaeps <- 1
 
 
 ## output path ---------------------------------------------------------------
-out_path <- here::here("results", "GrOU", paste0("W", d), paste0("Tsec", Tsec))
+out_path <- here::here("results", "GrOU", paste0("W", graph_name), paste0("Tsec", Tsec))
 dir.create(out_path, recursive = TRUE, showWarnings = FALSE)
 
 
@@ -130,7 +141,7 @@ dir.create(out_path, recursive = TRUE, showWarnings = FALSE)
 setting_to_save <- file.path(out_path, "setting_info.RData")
 setting_tmp     <- paste0(setting_to_save, ".", Sys.getpid(), ".tmp")
 save(Tsec, delta, nT,
-     W, d,
+     W, d, graph_tag,
      theta0, Q, R, gamma0, q,
      sigmaeps,
      file = setting_tmp)
@@ -201,9 +212,12 @@ scale_by_n <- TRUE                # scale on which lambda_grid is given, used by
 
 lambda_grid    <- 10^(seq(-6, -1.5, length.out = 10)) # Delta = 1, step_control = TRUE, scale_by_n = TRUE
 # 1e-6, 3.2e-6, 1e-5, 3.2e-5, 1e-4, 3.2e-4, 1e-3, 3.2e-3, 1e-2, 3.2e-2 (half a decade apart).
-# The last two values are for n.obs.stima = 1000: with the 8-value grid below, CV selected its
-# largest lambda (3.2e-3) in 7 of 10 replicates. At n.obs.stima = 5000 and 10000 the 8-value
-# grid was enough (selected lambda between 3.2e-6 and 1e-3):
+# This grid was tuned on the first network (graph_tag = ""); it is kept for the sparse one,
+# where it has not been tuned: check in *_selected.csv that the selected lambda is not at an
+# end of the grid.
+# First network: the last two values are for n.obs.stima = 1000; with the 8-value grid below,
+# CV selected its largest lambda (3.2e-3) in 7 of 10 replicates. At n.obs.stima = 5000 and
+# 10000 the 8-value grid was enough (selected lambda between 3.2e-6 and 1e-3):
 # lambda_grid    <- 10^(seq(-6, -2.5, length.out = 8))
 #
 # How the first 8 values were chosen:
@@ -233,9 +247,8 @@ rho_adapt_grid <- c(0.5, 1, 2)
 
 Bstima <- 10                      # number of replicates to fit (<= B)
 
-n.obs.stima.grid <- 1000                  # number of observations used in the fit;
+n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the fit;
                                           # the fit (and plots) are repeated for each value
-# n.obs.stima.grid <- c(1000, 5000, 10000)
 
 
 ## algorithm -----------------------------------------------------------------
