@@ -12,15 +12,17 @@ results/GrOU/W<d>/Tsec<Tsec>/
 ├── <fit_tag>.rds                   # fit results (one file per fit configuration)
 ├── <fit_tag>_checkpoint.rds        # run_mc_fits checkpoint
 ├── <fit_tag>_summary.csv           # summary table
-└── plots/<fit_tag>_*.pdf
+├── plots/<fit_tag>_*.pdf
+└── plots_comparative/<fit_tag without _nobs<n>>_*.pdf   # written by cGrOU_compare.R: one fit across
+                                    # its sample sizes (selected lambda, estimation error of theta)
 ```
 
-Written by `simulation_scripts/GrOU/cGrOU_compare.R`:
+Also written by `simulation_scripts/GrOU/cGrOU_compare.R`:
 
 ```
 results/GrOU/
 ├── fit_comparison.csv              # one row per fit, across networks, Delta and sample sizes
 ├── fit_comparison.md               # same table in Markdown, rounded
 ├── fit_comparison_lambda_rate_<mean|mode>.csv  # one selected lambda and rho_adapt per fit (numbers of the plots)
-└── plots/fit_comparison_*.pdf      # selected lambda against n.obs.stima
+└── fit_comparison_theta_error.csv  # bias and sd of the network and momentum effect, per fit and n.obs.stima
 ```

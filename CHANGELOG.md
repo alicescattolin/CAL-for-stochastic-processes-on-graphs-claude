@@ -5,6 +5,72 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ---
 
+## 2026-10-07
+
+### 18. `cGrOU_compare.R`: plots of the estimation error of theta against n; fits with different numbers of replicates kept apart
+
+Files: `simulation_scripts/GrOU/cGrOU_compare.R`, `results/README.md`.
+
+**New plots**
+
+One figure for the network effect (theta1) and one for the momentum effect (theta2); one panel per fit, the sample sizes side by side on the same scale.
+
+| File | Content |
+|---|---|
+| `<fit tag>_violin_thetahat_error_<network\|momentum>.pdf` | violin + boxplot of `thetahat - theta0` |
+| `<fit tag>_violin_thetahat_sqrt_n_error_<network\|momentum>.pdf` | violin + boxplot of `sqrt(n) * (thetahat - theta0)` |
+| `<fit tag>_density_thetahat_std_error_<network\|momentum>.pdf` | kernel density of `sqrt(n) * (thetahat - theta0) / sd` for each n, with the N(0, 1) density |
+
+**Where the plots are saved (all the plots of the script, those of the selected lambda included)**
+
+- In the results folder of the fit, subfolder `plots_comparative` (new setting `plots_folder`), next to `plots`: `results/GrOU/W<d>/Tsec<Tsec>/plots_comparative/`.
+- Named like the plots of `cGrOU_plot.R`, `<fit tag>_<plot>.pdf`, with the fit tag without `_nobs<n>`, e.g. `D10000_rep50_CALcv_wMEF_lam1em06-0p0316_rho0p5-2_nscaled_stepctrl_sqrt_n_lambda_mode.pdf`.
+- One set of files per fit: a figure no longer shows several fits in panels. A fit with one sample size only gets no plot (a line says so in the console).
+- The plots of the selected lambda are now `<fit tag>_sqrt_n_lambda_<mean|mode>.pdf` and `<fit tag>_n_rho_lambda_<mean|mode>.pdf` (before: `results/GrOU/plots/fit_comparison_*`). The ten existing files were moved; `results/GrOU/plots/` is now empty.
+- The table and the csv files stay in `results/GrOU/`. The two kinds of csv behind the plots (`fit_comparison_lambda_rate_<mean|mode>.csv`, `fit_comparison_theta_error.csv`) now contain all the fits of the table, not only the fits of the plots: changing `plot_graphs` / `plot_pattern` no longer changes them.
+- Plots made so far: `W20_sparse/Tsec10000` (50 replicates, `cal_cv`), and `W20/Tsec10000` (10 replicates: `MEF`, `MEF_stepctrl`, `CALbic`, `CALcv` with the grid up to 0.0032; 32 files). The settings in the script are now those of the second set, `plot_graphs <- "W20"`, `plot_pattern <- "^D10000_rep10_"`.
+- `W20/Tsec10000`, notes: `CALcv` with the grid up to 0.0316 has n = 1000 only, so no plot. `CALbic` has n = 1000 and 10000 only. `MEF` is the fit without step control, which diverged at `Delta = 1` (4, 5 and 6 valid replicates of 10); at n = 1000 its momentum effect is the same in all valid replicates (sd = 0), so that sample size is left out of its density plot.
+
+- `n = n.obs.stima`. `sd` is the standard deviation over the replicates of `sqrt(n) * thetahat`, for each fit and sample size, so `sqrt(n)` cancels: the density is that of `(thetahat - theta0) / sd(thetahat)`.
+- The error is centred on the true value, not on the mean of the estimates: a bias shifts the density away from zero.
+- Kernel density: `density()` with its defaults (Gaussian kernel, bandwidth `bw.nrd0`).
+- Style of `box_gammahat()` (`functions/GrOU_plots.R`): `theme_bw()`, violins and boxes in `cadetblue4` with `cadetblue3` fill (alpha 0.2), true value (zero error) as a `deeppink4` square, mean over the replicates as a `darkgoldenrod3` circle, legend "Legend", subtitle `Delta = ...     n.rep = ...`. In the density plots the sample sizes are shades of cadet blue, light to dark, and N(0, 1) is dashed in `deeppink4`.
+- Violins are drawn with the same maximum width for every n.
+- The description of the fit (network, `Delta`, replicates, fit name) is in the subtitle.
+- New file `results/GrOU/fit_comparison_theta_error.csv`: bias, sd, `sqrt(n)` times each, and bias / sd, for each fit, parameter and n.
+
+**Which fits are plotted**
+
+- New settings `plot_graphs` (networks) and `plot_pattern` (regular expression on the file name of the fit), used by all the plots of the script. Now `"W20_sparse"` and `"rep50_"`.
+- `rate_graphs` (entry 16) is replaced by `plot_graphs`.
+- `rate_stat` can now hold both values, `c("mean", "mode")` (now set): the plots of the selected lambda and their csv are then made for the mean and for the most selected value in one run.
+- The four plots of the selected lambda and the two `fit_comparison_lambda_rate_*.csv` in `results/GrOU/` are now those of the 50-replicate fits (before: 10 replicates).
+- The table still contains every fit.
+
+**Fits that differ only in the number of replicates**
+
+- With the 50-replicate fits next to the 10-replicate ones, two fits had the same network, `Delta`, fit name and n. In the plots of the selected lambda they would have been drawn as one line.
+- The name of a fit in the plots now ends with the number of replicates, e.g. `(50 replicates)`, and the rows of the table are ordered by it.
+- Table: 24 rows (the 21 earlier rows are unchanged, 3 new ones for the 50-replicate fits, which have `parallel` and `total elapsed time` filled).
+
+**Result on `W20_sparse`, 50 replicates (`cal_cv`, `Delta = 1`)**
+
+| Parameter | n | bias | sd | sqrt(n) * bias | sqrt(n) * sd | bias / sd |
+|---|---|---|---|---|---|---|
+| network | 1000 | -0.0905 | 0.0537 | -2.86 | 1.70 | -1.69 |
+| network | 5000 | -0.0204 | 0.0153 | -1.44 | 1.09 | -1.33 |
+| network | 10000 | -0.0120 | 0.0159 | -1.20 | 1.59 | -0.76 |
+| momentum | 1000 | -0.0845 | 0.0262 | -2.67 | 0.83 | -3.22 |
+| momentum | 5000 | -0.0165 | 0.0101 | -1.17 | 0.72 | -1.63 |
+| momentum | 10000 | -0.0085 | 0.0081 | -0.85 | 0.81 | -1.05 |
+
+**Checks done**
+
+- The bias of both parameters equals `bias.theta1` / `bias.theta2` of the three `*_summary.csv` files.
+- The 21 earlier rows of the table are identical to the previous version; with `plot_pattern = "rep10_"` and `rate_stat = "mean"` the csv of the selected lambda is identical to the one of entry 16.
+- Run with all the fits in the plots (plots written in the three results folders, the fit with one sample size skipped), with a `cal_grid` fit built for the test (one set of files per grid point), and with a pattern that matches no fit (warning, no plot).
+- Selected lambda, 50 replicates: the mean on the summed scale equals the mean of `lambda_used` saved in the fit (n = 1000); the most selected values agree with the table. `rate_stat` with one value and with both gives the same files.
+
 ## 2026-10-06
 
 ### 17. Main set for 50 replicates on the sparse network
