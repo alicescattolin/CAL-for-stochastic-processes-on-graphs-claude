@@ -5,6 +5,49 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ---
 
+## 2026-10-08
+
+### 19. New function `build_basis_mom_effect()`: constraint basis with a common momentum effect only
+
+Files: `functions/CAL_LS_functions.R` (function written by Alice; this entry documents it).
+
+**What it returns (`graph_known = FALSE`)**
+
+The n^2 x (n^2 - n + 1) matrix R such that vec(Q) = R gamma gives every Q with a constant diagonal; the off-diagonal entries are free.
+
+- Column 1 = vec(I): `gamma[1]` is the common diagonal (momentum effect theta2).
+- Columns 2 to n^2 - n + 1: one unit vector per off-diagonal entry, in the order of vec(Q) (column by column), so `gamma[-1]` are the off-diagonal entries of Q.
+- Construction: as in `build_basis_nemo()`, but the only constraints are `diff_mat(n)` applied to the diagonal (n - 1 equations q[i+1, i+1] - q[i, i] = 0). No echelon decomposition is needed: the first n - 1 diagonal entries are written in terms of the n-th.
+
+**Comparison with `build_basis_nemo()` (the basis used in the study)**
+
+| | `build_basis_nemo()` | `build_basis_mom_effect()` |
+|---|---|---|
+| constraints on Q | constant diagonal and constant row sums of the off-diagonal part | constant diagonal |
+| number of constraints | 2n - 2 | n - 1 |
+| columns (parameters), n = 20 | 362 | 381 |
+| network effect theta1 | common to all rows (off-diagonal row sum) | not defined: each row has its own off-diagonal sum |
+
+The span of `build_basis_nemo()` is contained in the span of `build_basis_mom_effect()`: the nemo model is the new one with the extra constraint of constant row sums.
+
+**`graph_known = TRUE`**
+
+- Returns `c(diag(n))`, i.e. Q = theta2 I: one parameter, the momentum effect.
+- `Sbar` is computed but not used, and `Sg` must still be given (with `Sg = NULL`: error in `diag()`).
+- The result is a vector, not a one-column matrix (`build_basis_nemo()` returns a matrix with `cbind()`).
+
+**Not used yet** by the simulation scripts (`cGrOU_main.R` builds R with `build_basis_nemo()`). Points to check before using it:
+
+- `mat_to_par()` takes theta1 from the first row of Q; in this model the off-diagonal row sums differ from row to row.
+- The support recovery and the positivity constraint z = R gamma >= 0 apply as before (z = vec(Q)).
+
+**Checks done** (R 4.3.3, n = 3, 5, 20)
+
+- Dimension n^2 x (n^2 - n + 1) and full column rank.
+- For random gamma, Q = matrix(R gamma) has a constant diagonal and non-constant row sums.
+- Column 1 equals vec(I); the other columns are the unit vectors of the off-diagonal entries; `gamma[-1]` equals the off-diagonal of Q.
+- Every column of `build_basis_nemo(n)` lies in the span of `build_basis_mom_effect(n)`.
+
 ## 2026-10-07
 
 ### 18. `cGrOU_compare.R`: plots of the estimation error of theta against n; fits with different numbers of replicates kept apart

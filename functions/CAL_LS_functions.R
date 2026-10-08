@@ -127,6 +127,45 @@ build_basis_nemo = function(n, graph_known = FALSE, Sg = NULL){
 }
 
 
+build_basis_mom_effect <- function(n, graph_known = FALSE, Sg = NULL){
+  
+  
+  if(!graph_known){
+    
+    r_phi = n-1                         # rank of phi
+    dk = n^2 - r_phi                    # dimension of the kernel of phi
+    
+    idx_diag <- n * (1:n) - n + (1:n)
+    idx      <- c(idx_diag, setdiff(1:n^2, idx_diag))
+    
+    A1 <- diff_mat(n)[,1:r_phi]
+    A2 <- matrix(0, nrow = r_phi, ncol = dk)
+    A2[r_phi,1] <- 1
+    
+    
+    basis = Matrix(0, nrow = n^2, ncol = dk, sparse = T)
+    basis[(r_phi+1):n^2,] = Diagonal(dk)
+    tic("basis sapply+solve")
+    basis[1:r_phi,] = sapply(1:dk, function(i)
+      solve(A1, - A2[,i]) %>% as.numeric() )
+    toc()
+    # 10 nodes : 0.01 seconds
+    # 30 nodes : 0.17 seconds
+    # 100 nodes : 2.060000 seconds
+    # 300 nodes : 41.450000 seconds
+    
+    basis = Matrix(basis, sparse = TRUE)[order(idx),]
+  } else if(graph_known){
+    
+    Sbar = diag(rowSums(Sg)^(-1)) %*% Sg
+    basis = c(diag(n))
+    
+  }
+  
+  return(basis)
+}
+
+
 my.mse = function(psi, X, y){
   n = length(y)
   return(sum((y - X %*% psi)^2) / n)
