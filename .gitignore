@@ -29,3 +29,6 @@ desktop.ini
 # ---- Obsidian ----
 .obsidian/
 .trash/
+
+# ---- files written by Claude sessions outside the project folders ----
+Claude outputs/
