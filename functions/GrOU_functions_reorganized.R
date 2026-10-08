@@ -950,6 +950,30 @@ compute_adaptive_weights <- function(kappahat,
   
 }
 
+resolve_sign_constraint <- function(sign_constraint, d){
+
+  # Sign vector s of the z-update of cal_mef_admm() (see its argument sign_constraint).
+  #   *sign_constraint* : "nonneg", "none", a scalar (1, 0 or -1), or a vector of length d^2
+  #                       with entries 1, 0, -1
+  #   *d*               : number of nodes
+  #
+  # OUTPUT
+  #   [ d^2 x 1 ] vector with entries in {1, 0, -1}; stops with an error for any other input.
+
+  if (is.character(sign_constraint)) {
+    sgn <- switch(match.arg(sign_constraint, c("nonneg", "none")),
+                  nonneg = rep(1, d^2),
+                  none   = rep(0, d^2))
+  } else {
+    sgn <- as.numeric(sign_constraint)
+    if (length(sgn) == 1) sgn <- rep(sgn, d^2)
+    if (length(sgn) != d^2 || !all(sgn %in% c(-1, 0, 1)))
+      stop("sign_constraint must be \"nonneg\", \"none\", or a vector of length nrow(Y)^2 ",
+           "(or a scalar) with entries 1, 0, -1")
+  }
+  sgn
+}
+
 prox_signed_weighted_l1 <- function(v, kappa, sgn){
 
   # Proximal operator of the weighted L1 norm with sign constraints, i.e. the z-update of
@@ -1099,7 +1123,8 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
   #                                      rows of Q share one sum (the network effect), so "nonneg"
   #                                      forces the network effect to be >= 0, and when the data want
   #                                      it negative every off-diagonal entry is set to 0.
-  #                                      Passed on by cv_cal_mef() and bic_cal_mef() through `...`.
+  #                                      Argument of cv_cal_mef() too; bic_cal_mef() passes it on
+  #                                      through `...`.
   
   
   # OUTPUTS
@@ -1120,17 +1145,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
   q  <- ncol(R)
 
   # sign vector of the z-update (see sign_constraint above)
-  if (is.character(sign_constraint)) {
-    sgn <- switch(match.arg(sign_constraint, c("nonneg", "none")),
-                  nonneg = rep(1, d^2),
-                  none   = rep(0, d^2))
-  } else {
-    sgn <- as.numeric(sign_constraint)
-    if (length(sgn) == 1) sgn <- rep(sgn, d^2)
-    if (length(sgn) != d^2 || !all(sgn %in% c(-1, 0, 1)))
-      stop("sign_constraint must be \"nonneg\", \"none\", or a vector of length nrow(Y)^2 ",
-           "(or a scalar) with entries 1, 0, -1")
-  }
+  sgn <- resolve_sign_constraint(sign_constraint, d)
   
   if(is.null(RtR))
     RtR <- crossprod(R)
@@ -1641,6 +1656,7 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
                        loss_fn = NULL,
                        parallel = FALSE, n_workers = NULL, functions_files = NULL,
                        step_control = FALSE,
+                       sign_constraint = "nonneg",
                        verbose = TRUE, ...) {
   # Select (lambda, rho_adapt) jointly for cal_mef_admm() by leave-k-out future CV -- the
   # 2-hyperparameter extension of cv_lambda_cal_mef_admm(). Same CV splitting, same default loss,
@@ -1663,6 +1679,10 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
   #   with weights = NULL or a fixed vector, every rho_adapt gives an identical
   #   fit, so cv_cal_mef() warns (but still runs) if weights isn't TRUE.
   # step_control : passed to cal_mef_admm() and to the first-stage mef_gauss_newton() of each fold.
+  # sign_constraint : "nonneg" (default), "none", or a vector of length nrow(Y)^2 with entries 1, 0, -1;
+  #   passed to cal_mef_admm() on every job, see there. Checked once before the folds are fitted, so
+  #   an invalid value stops here instead of making every job fail. The first-stage fit of each
+  #   fold (mef_gauss_newton()) is unpenalised and has no sign constraint, whatever this setting.
   # weight_eps : see cal_mef_admm() -- floor before the negative power in the adaptive weight
   #   formula; held fixed across the grid (not swept).
   # min_train, k, step, window, gap : see leave_k_out_future_splits().
@@ -1684,10 +1704,12 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
   #   summary (data.frame: lambda, rho_adapt, mean_error, se_error, n_valid -- one row per
   #     combination, aggregated across folds),
   #   best_lambda, best_rho_adapt (jointly minimizing mean_error over the full grid),
-  #   splits.
+  #   splits,
+  #   sign_constraint ([ nrow(Y)^2 x 1 ] sign vector used by every fit, entries 1, 0, -1).
 
   window <- match.arg(window)
   nT <- ncol(Y)
+  sgn <- resolve_sign_constraint(sign_constraint, nrow(Y))   # check the input before any fit
   lambda_grid <- sort(unique(lambda_grid))
   rho_adapt_grid <- sort(unique(rho_adapt_grid))
   
@@ -1775,7 +1797,7 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
       do.call(cal_mef_admm, c(list(fd$Y_train, R, RtR, R_sparse, vec.r = vec.r, Delta = Delta, lambda = lam, rho = rho,
                                    fit_adapt = job_fit_adapt, rho_adapt = ra, weight_eps = weight_eps,
                                    damping = damping, maxiter = maxiter, abstol = abstol, reltol = reltol,
-                                   step_control = step_control),
+                                   step_control = step_control, sign_constraint = sgn),
                               extra_args)),
       error = function(e) {
         warning(sprintf("fold %d, lambda %.4g, rho_adapt %.4g: cal_mef_admm() failed (%s)",
@@ -1844,7 +1866,8 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
     summary        = summary_df,
     best_lambda    = best_lambda,
     best_rho_adapt = best_rho_adapt,
-    splits         = splits
+    splits         = splits,
+    sign_constraint = sgn
   )
 }         
 

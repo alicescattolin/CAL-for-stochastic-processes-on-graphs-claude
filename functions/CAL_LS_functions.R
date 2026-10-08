@@ -129,7 +129,6 @@ build_basis_nemo = function(n, graph_known = FALSE, Sg = NULL){
 
 build_basis_mom_effect <- function(n, graph_known = FALSE, Sg = NULL){
   
-  
   if(!graph_known){
     
     r_phi = n-1                         # rank of phi

@@ -7,6 +7,26 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-08
 
+### 21. `cv_cal_mef()`: argument `sign_constraint`
+
+Files: `functions/GrOU_functions_reorganized.R`; `functions/CAL_LS_functions.R` (one blank line removed at the top of `build_basis_mom_effect()`, no effect on the code).
+
+- New argument `sign_constraint` of `cv_cal_mef()` (default `"nonneg"`), the same as in `cal_mef_admm()` (entry 20): `"nonneg"`, `"none"`, or a vector of length d^2 with entries 1, 0, -1. Passed to `cal_mef_admm()` on every (fold, lambda, rho_adapt) job. Before, it could only be given through `...`; giving it both ways is now an error (duplicate argument).
+- The value is checked once, before the folds are fitted: an invalid value stops at once instead of making every job fail (each job's error is caught and becomes an NA in the CV table).
+- The output has a new element `sign_constraint`, the sign vector used.
+- The first-stage fit of each fold (`mef_gauss_newton()`) is unpenalised and has no sign constraint, whatever the setting.
+- New helper `resolve_sign_constraint(sign_constraint, d)`, which turns the argument into the sign vector; `cal_mef_admm()` now uses it too (same result as before).
+- `bic_cal_mef()` is unchanged: it still passes `sign_constraint` on through `...`.
+
+**Checks done** (R 4.3.3; 17-node fMRI-like simulated data, `build_basis_nemo()`, `Delta = 1/0.75`, step control, `scale_by_n = TRUE`, 2 folds, `lambda_grid = c(1e-4, 1e-3)`)
+
+- Default: output identical (`identical()`) to the previous version.
+- `sign_constraint = "none"` as the new argument: output identical to the previous version with `"none"` given through `...`.
+- Sign vector (diagonal >= 0, off-diagonal free): runs, and the returned `sign_constraint` equals the vector given.
+- Invalid values (`"nonpos"`, a vector of the wrong length, entries other than 1, 0, -1) stop before any fit.
+- `cal_mef_admm()` after the change: output identical to the previous version with `"nonneg"`, `"none"` and a sign vector.
+- `parallel = TRUE` (2 PSOCK workers, `functions_files` given): output identical to the serial run.
+
 ### 20. `cal_mef_admm()`: option `sign_constraint` to remove the non-negativity constraint
 
 Files: `functions/GrOU_functions_reorganized.R`.
