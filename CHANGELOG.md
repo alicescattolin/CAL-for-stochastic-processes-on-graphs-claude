@@ -7,6 +7,39 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ## 2026-10-08
 
+### 20. `cal_mef_admm()`: option `sign_constraint` to remove the non-negativity constraint
+
+Files: `functions/GrOU_functions_reorganized.R`.
+
+**Why.** The z-update `pmax(R gamma + u - lambda / rho * w, 0)` forces every entry of z = R gamma (= vec(Q) - vec.r) to be >= 0. With `build_basis_nemo()` the off-diagonal rows of Q all have the same sum, the network effect theta1, so the constraint forces theta1 >= 0, and when the data want theta1 < 0 the off-diagonal part is set to 0. On the fMRI data (17 network averages of Schaefer 100, 1200 time points) the unpenalised fit with step control gives theta2 = 0.040, theta1 = -0.015; the penalised fits give theta2 = 0 and theta1 = 0.071, 0.070, 0.054, 0 for lambda = 1e-7, 1e-5, 1e-3, 1.
+
+**New argument `sign_constraint`** (default `"nonneg"`). The problem solved is
+
+    min f(gamma) + lambda * sum_j w_j |z_j|   s.t.  R gamma = z,  s_j z_j >= 0,
+
+with f = 0.5 ||G_n||^2 (`step_control = FALSE`) or the least-squares criterion S (`step_control = TRUE`), and s the sign vector:
+
+| `sign_constraint` | s | z-update, v = R gamma + u, k_j = lambda w_j / rho |
+|---|---|---|
+| `"nonneg"` (default) | all 1 | max(v_j - k_j, 0): the original algorithm, identical results |
+| `"none"` | all 0 | sign(v_j) max(\|v_j\| - k_j, 0): soft-thresholding |
+| vector of length d^2 with entries 1, 0, -1 (a scalar is recycled) | as given | per entry: max(v_j - k_j, 0) / soft-thresholding / min(v_j + k_j, 0) |
+
+E.g. `ifelse(c(diag(d)) == 1, 1, 0)`: diagonal >= 0, off-diagonal free; `ifelse(c(diag(d)) == 1, 1, -1)`: diagonal >= 0, off-diagonal <= 0.
+
+Only the z-update changes (the proximal operator of the penalty plus the sign constraint); the gamma-update, the u-update, the stopping rule and the rho rule are those of the original algorithm. New helper `prox_signed_weighted_l1(v, kappa, sgn)`; new output `sign_constraint` (the sign vector used). `cv_cal_mef()` and `bic_cal_mef()` pass the option on through `...`.
+
+**Checks done** (R 4.3.3)
+
+- Default: output identical (`identical()`) to the previous version in three settings (17-node fMRI-like simulated data with `build_basis_nemo()`, step control; GrOU data on a 10-node ring, `Delta = 0.1`, original iteration, `rho = 1` and `"auto"`). `sign_constraint = 1` and `rep(1, d^2)` give the default.
+- `prox_signed_weighted_l1()` against a numerical 1-D minimisation, 3000 random entries with random signs: max difference 4.5e-8, no sign violation.
+- KKT conditions at the solution, all four sign settings, lambda = 1e-6, 1e-4, 1e-3 (fMRI-like data, step control, multiplier y = rho u): grad S + R'y = 0 to a relative 3e-3 or better; y_j = lambda w_j sign(z_j) on the non-zero entries; y_j in the subdifferential on the zero entries; primal residual < 1e-5.
+- fMRI-like simulated data (unpenalised theta2 = 0.184, theta1 = -0.148): `"nonneg"` gives theta1 = 0 and no edge at every lambda (RSS 4805 vs 4562 unpenalised); `"none"` gives theta1 = -0.148 / -0.139 / -0.075 with 261 / 165 / 61 of 272 edges (RSS 4562 / 4571 / 4653) for lambda = 1e-6 / 1e-4 / 1e-3.
+- GrOU data on a 10-node ring (theta2 = 0.9, `Delta = 0.1`, n = 5000, original iteration, lambda = 1e-8 / 1e-7): with theta1 = -0.5, `"nonneg"` gives theta1 = +0.18 / +0.11, theta2 = 0.71, 7 of 20 true edges; `"none"` gives theta1 = -0.42 / -0.40, theta2 = 0.90 / 0.88, 20 of 20 true edges. With theta1 = +0.5, `"none"` gives theta1 = 0.54 / 0.48 against 0.76 / 0.59 with `"nonneg"` (the false positives are all positive under the constraint and raise the row sum; without it they have both signs).
+- `bic_cal_mef(..., sign_constraint = "none")` runs and the selected fit has the free sign vector.
+
+**Not done.** The simulation scripts (`cGrOU_main.R`, `cGrOU_fit.R`) and `grou_fit_tag()` do not know the option: fits with `sign_constraint != "nonneg"` would get the same file names as the constrained ones. Stationarity of Q (all eigenvalues with positive real part) is not imposed by any setting; with `build_basis_nemo()`, Q 1 = (theta2 + theta1) 1, so theta2 + theta1 > 0 is necessary.
+
 ### 19. New function `build_basis_mom_effect()`: constraint basis with a common momentum effect only
 
 Files: `functions/CAL_LS_functions.R` (function written by Alice; this entry documents it).

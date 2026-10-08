@@ -950,6 +950,33 @@ compute_adaptive_weights <- function(kappahat,
   
 }
 
+prox_signed_weighted_l1 <- function(v, kappa, sgn){
+
+  # Proximal operator of the weighted L1 norm with sign constraints, i.e. the z-update of
+  # cal_mef_admm():
+  #     argmin_z  0.5 * ||z - v||^2 + sum_j kappa_j |z_j|   s.t.  z_j >= 0 where sgn_j = 1,
+  #                                                                z_j <= 0 where sgn_j = -1.
+  # The problem is separable, so it is solved entry by entry:
+  #     sgn_j =  1 :  z_j = max(v_j - kappa_j, 0)
+  #     sgn_j =  0 :  z_j = sign(v_j) * max(|v_j| - kappa_j, 0)      (soft-thresholding)
+  #     sgn_j = -1 :  z_j = min(v_j + kappa_j, 0)
+  #
+  #   *v*      : [ m x 1 ]            point at which the operator is evaluated
+  #   *kappa*  : [ m x 1 ] or scalar  thresholds, >= 0 (lambda * w_j / rho in cal_mef_admm())
+  #   *sgn*    : [ m x 1 ]            entries in {1, 0, -1}
+  #
+  # OUTPUT
+  #   [ m x 1 ] vector z.
+
+  kappa <- rep_len(kappa, length(v))
+  z   <- sign(v) * pmax(abs(v) - kappa, 0)
+  pos <- sgn > 0
+  neg <- sgn < 0
+  z[pos] <- pmax(v[pos] - kappa[pos], 0)
+  z[neg] <- pmin(v[neg] + kappa[neg], 0)
+  z
+}
+
 cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0.1,
                          lambda = 1, rho = 1,
                          fit_adapt = FALSE,
@@ -965,6 +992,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
                          step_control = FALSE,
                          armijo = 1e-4, min_step = 1e-10,
                          rho_range = c(1/4, 1e4),
+                         sign_constraint = "nonneg",
                          br = FALSE){
   
   if(br) browser()
@@ -1052,6 +1080,26 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
   #  * maxiter *   scalar                maximum number of ADMM iterations
   #  * abstol, reltol * scalars          absolute/relative tolerances for the primal/dual
   #                                      residual stopping rule
+  #  * sign_constraint * "nonneg",       sign constraint on z = R gamma (= vec(Q) - vec.r), imposed
+  #                      "none", or      in the z-update. The problem solved is
+  #                      [ n.nodes^2 x 1 ]   min  f(gamma) + lambda * sum(w * |z|)
+  #                      vector with         s.t. R gamma = z,  s_j z_j >= 0 for every j,
+  #                      entries in      with f the criterion of step_control and s the sign vector.
+  #                      {1, 0, -1}      "nonneg" (default): s = 1, all entries of Q - vec.r >= 0;
+  #                                        the original algorithm, identical results.
+  #                                      "none": s = 0, no sign constraint; the z-update is
+  #                                        plain (weighted) soft-thresholding.
+  #                                      vector s: z_j >= 0 where s_j = 1, z_j <= 0 where s_j = -1,
+  #                                        z_j free where s_j = 0. E.g. with
+  #                                        s <- ifelse(c(diag(n.nodes)) == 1, 1, 0)
+  #                                        the diagonal of Q stays >= 0 and the off-diagonal is free;
+  #                                        with ifelse(c(diag(n.nodes)) == 1, 1, -1) the off-diagonal
+  #                                        is <= 0. A scalar (1, 0 or -1) is recycled.
+  #                                      Why it matters: with build_basis_nemo() all off-diagonal
+  #                                      rows of Q share one sum (the network effect), so "nonneg"
+  #                                      forces the network effect to be >= 0, and when the data want
+  #                                      it negative every off-diagonal entry is set to 0.
+  #                                      Passed on by cv_cal_mef() and bic_cal_mef() through `...`.
   
   
   # OUTPUTS
@@ -1063,12 +1111,26 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
   #                       stops changing after a few iterations, e.g.
   #                       max(which(diff(fit$rho_admm_history) != 0)) + 1  = last iteration
   #                       that started with a new rho (-Inf if rho never changed)
+  #  * sign_constraint * [ n.nodes^2 x 1 ]  sign vector s used in the z-update (1, 0 or -1)
   
   R <- as.matrix(R)
   
   d  <- nrow(Y)
   nT <- dim(Y)[2]
   q  <- ncol(R)
+
+  # sign vector of the z-update (see sign_constraint above)
+  if (is.character(sign_constraint)) {
+    sgn <- switch(match.arg(sign_constraint, c("nonneg", "none")),
+                  nonneg = rep(1, d^2),
+                  none   = rep(0, d^2))
+  } else {
+    sgn <- as.numeric(sign_constraint)
+    if (length(sgn) == 1) sgn <- rep(sgn, d^2)
+    if (length(sgn) != d^2 || !all(sgn %in% c(-1, 0, 1)))
+      stop("sign_constraint must be \"nonneg\", \"none\", or a vector of length nrow(Y)^2 ",
+           "(or a scalar) with entries 1, 0, -1")
+  }
   
   if(is.null(RtR))
     RtR <- crossprod(R)
@@ -1293,8 +1355,10 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
     
     }
 
-    # z-update: MODIFIED for D x >= 0 constraint
-    z <- pmax(R %*% gamma + u_k - lambda_used / rho * weights, 0)
+    # z-update: proximal step of lambda * sum(w * |z|) + sign constraint (prox_signed_weighted_l1());
+    # with sign_constraint = "nonneg" this is pmax(R gamma + u - lambda / rho * w, 0), as before
+    z <- matrix(prox_signed_weighted_l1(as.numeric(R %*% gamma + u_k), lambda_used / rho * weights, sgn),
+                ncol = 1)
     
     # u-update (dual)
     u <- u_k + R %*% gamma - z
@@ -1344,7 +1408,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
               J = J_k, Jk_eig_val = Jk_eig_val, resids = resids,
               r_norm = r_norm, s_norm = s_norm,
               rho_admm_history = rho_admm_history,
-              lambda_used = lambda_used,
+              lambda_used = lambda_used, sign_constraint = sgn,
               step_control = step_control, criterion = criterion, step_length = step_length))
 }
 
