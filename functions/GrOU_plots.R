@@ -312,3 +312,143 @@ support_recovery_rates <- function(kappa, kappahat, tol = 1e-8) {
     mean_prop_zero_included    = mean(prop_zero_included)
   )
 }
+
+
+.hatch_unit_segments <- function(n){
+  # n diagonal (slope +1) segments clipped to the unit square [0,1]^2, equally spaced
+  cc = -1 + 2 * (1:n) / (n + 1)
+  data.frame(u0 = pmax(0, -cc), v0 = pmax(0,  cc),
+             u1 = pmin(1, 1 - cc), v1 = pmin(1, 1 + cc))
+}
+
+heatmap_Wbar <- function(Wbar, title = NULL,
+                         x_names = NULL, y_names = NULL,
+                         xlab = "", ylab = "",
+                         x_angle = 0,
+                         zero_tol = 0, zero_outline = TRUE,
+                         zero_col = "black", zero_lwd = 0.5,
+                         zero_label = "estimated zero",
+                         zero_style = "hatch",
+                         zero_hatch_col = "grey60", zero_hatch_n = 4, zero_hatch_lwd = 0.3,
+                         zero_fill = "grey85",
+                         layout = "matrix"){
+  
+  # Wbar     :  [ d x d ] matrix
+  # title    :  plot title (default "Heatmap of fitted matrix")
+  # layout   :  "matrix" (default): the plot reads like the printed matrix, Wbar[i,j] is drawn at
+  #               row i (y-axis, top to bottom) and column j (x-axis, left to right)
+  #             "transposed": old orientation, Wbar[i,j] drawn at x = i, y = j
+  # x_names  :  tick labels for the x-axis, one per x position
+  #             ("matrix": columns of Wbar, default colnames(Wbar); "transposed": rows, default rownames(Wbar)),
+  #             falling back to 1, 2, ... when Wbar has no dimnames
+  # y_names  :  tick labels for the y-axis, one per y position, top to bottom
+  #             ("matrix": rows of Wbar, default rownames(Wbar); "transposed": columns, default colnames(Wbar))
+  # xlab, ylab : axis titles (default: none)
+  # x_angle  :  rotation of the x-axis tick labels in degrees (e.g. 90 for long names)
+  # zero_tol :  entries with |Wbar[i,j]| <= zero_tol are treated as estimated zeros (default 0 = exact zeros)
+  # zero_outline : if TRUE, draw a perimeter around the estimated-zero entries
+  # zero_col, zero_lwd : colour and line width of that perimeter
+  # zero_label : text of the legend key for the estimated zeros (NULL = no legend key)
+  # zero_style : how to mark the inside of the estimated-zero entries, any of
+  #              "hatch" (grey diagonal lines), "fill" (flat grey fill), both c("fill", "hatch"), or "none"
+  # zero_hatch_col, zero_hatch_n, zero_hatch_lwd : colour, number of lines per entry and line width of the hatching
+  # zero_fill : fill colour used by zero_style = "fill"
+  
+  layout = match.arg(layout, c("matrix", "transposed"))
+  if(layout == "matrix"){
+    nx = ncol(Wbar); ny = nrow(Wbar)
+    x_default = colnames(Wbar); y_default = rownames(Wbar)
+  } else {
+    nx = nrow(Wbar); ny = ncol(Wbar)
+    x_default = rownames(Wbar); y_default = colnames(Wbar)
+  }
+  
+  if(is.null(title))
+    title = "Heatmap of fitted matrix"
+  
+  if(is.null(x_names))
+    x_names = if(!is.null(x_default)) x_default else 1:nx
+  if(is.null(y_names))
+    y_names = if(!is.null(y_default)) y_default else 1:ny
+  
+  if(length(x_names) != nx)
+    stop("x_names must have length ", nx, " (number of x positions with layout = \"", layout, "\")")
+  if(length(y_names) != ny)
+    stop("y_names must have length ", ny, " (number of y positions with layout = \"", layout, "\")")
+  if(!all(zero_style %in% c("hatch", "fill", "none")))
+    stop("zero_style must be any of \"hatch\", \"fill\", \"none\"")
+  
+  do_hatch = "hatch" %in% zero_style
+  do_fill  = "fill"  %in% zero_style
+  
+  # long format with integer positions, built directly so that dimnames on Wbar
+  # do not turn the indices into factors
+  if(layout == "matrix"){
+    df = data.frame(nodes.x = as.vector(col(Wbar)),   # column j -> x
+                    nodes.y = as.vector(row(Wbar)),   # row i    -> y (reversed scale: row 1 on top)
+                    signal  = as.vector(Wbar))
+  } else {
+    df = data.frame(nodes.x = as.vector(row(Wbar)),
+                    nodes.y = as.vector(col(Wbar)),
+                    signal  = as.vector(Wbar))
+  }
+  df_zero = df[abs(df$signal) <= zero_tol, , drop = FALSE]
+  any_zero = nrow(df_zero) > 0
+  draw_zero = any_zero && (zero_outline || do_hatch || do_fill)
+  show_zero_key = draw_zero && !is.null(zero_label)
+  if(draw_zero)
+    df_zero$zero_type = if(show_zero_key) zero_label else "zero"
+  
+  # hatching: the same unit-square segments shifted onto every zero entry
+  if(any_zero && do_hatch){
+    hs = .hatch_unit_segments(zero_hatch_n)
+    df_hatch = do.call(rbind, lapply(seq_len(nrow(df_zero)), function(k){
+      data.frame(x0 = df_zero$nodes.x[k] - 0.5 + hs$u0, y0 = df_zero$nodes.y[k] - 0.5 + hs$v0,
+                 x1 = df_zero$nodes.x[k] - 0.5 + hs$u1, y1 = df_zero$nodes.y[k] - 0.5 + hs$v1)
+    }))
+  }
+  
+  # legend key reproducing the look of a zero entry (fill, hatching, perimeter)
+  key_zero = function(data, params, size){
+    grobs = list(grid::rectGrob(gp = grid::gpar(col = NA, fill = if(do_fill) zero_fill else "white")))
+    if(do_hatch){
+      hs = .hatch_unit_segments(zero_hatch_n)
+      # y-axis of the plot is reversed, so mirror vertically to match the direction drawn in the panel
+      grobs = c(grobs, list(grid::segmentsGrob(hs$u0, 1 - hs$v0, hs$u1, 1 - hs$v1,
+                                               gp = grid::gpar(col = zero_hatch_col, lwd = zero_hatch_lwd * .pt))))
+    }
+    if(zero_outline)
+      grobs = c(grobs, list(grid::rectGrob(gp = grid::gpar(col = zero_col, fill = NA, lwd = zero_lwd * .pt))))
+    do.call(grid::grobTree, grobs)
+  }
+  
+  p = ggplot(df, aes(nodes.x, nodes.y)) +   
+    geom_tile(aes(fill = signal)) +
+    {if(any_zero && do_fill)
+      geom_tile(data = df_zero, fill = zero_fill)} +
+    {if(any_zero && do_hatch)
+      geom_segment(data = df_hatch, aes(x = x0, y = y0, xend = x1, yend = y1), inherit.aes = FALSE,
+                   colour = zero_hatch_col, linewidth = zero_hatch_lwd, lineend = "butt")} +
+    {if(draw_zero)
+      geom_tile(data = df_zero, aes(colour = zero_type), fill = NA,
+                linewidth = if(zero_outline) zero_lwd else 0, alpha = 0,
+                show.legend = show_zero_key, key_glyph = key_zero)} +
+    {if(draw_zero)
+      scale_colour_manual(name = NULL, values = setNames(if(zero_outline) zero_col else NA, df_zero$zero_type[1]),
+                          guide = guide_legend(order = 2))} +
+    scale_x_continuous(breaks = 1:nx, labels = x_names) +
+    scale_y_reverse(breaks = 1:ny, labels = y_names) +
+    scale_fill_gradient2(low = "blue", high = "red", mid = "white", midpoint = 0,
+                         guide = guide_colourbar(order = 1)) +
+    ggtitle(title) +
+    xlab(xlab) +
+    ylab(ylab) +
+    theme_bw() +
+    theme(panel.grid = element_blank(),
+          axis.text.x = element_text(angle = x_angle,
+                                     hjust = if(x_angle == 0) 0.5 else 1,
+                                     vjust = if(x_angle == 90) 0.5 else 1))
+  
+  return(p)
+}
+

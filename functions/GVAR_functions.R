@@ -738,32 +738,47 @@ VAR_linfit2 = function(x, R, p = 1, Sigma_u_inv,
 
 
 
-mat_to_par <- function(mat, proj = FALSE, basis = NULL){
+mat_to_par <- function(mat,
+                       common.mom = TRUE, common.net = TRUE,
+                       proj = FALSE, basis = NULL){
   
-  #browser()
   # input
   # *mat*  :  [ k x k ]  squared matrix s.t. constant diag + constant rowSums
   #browser()
   k = nrow(mat)
   
-  is.star = ((diag(mat) %>% all_equal_tol) & (rowSums(mat) %>% all_equal_tol) )
+  if(isTRUE(common.mom) & isTRUE(common.net))
+    is.star = ((diag(mat) %>% all_equal_tol) & (rowSums(mat) %>% all_equal_tol) )
+  else if(isTRUE(common.mom))
+    is.star = (diag(mat) %>% all_equal_tol)
   
   if(proj){
     gamma_proj = (solve(t(basis)%*%basis) %*% t(basis) %*% c(mat))
     mat = (basis %*% gamma_proj) %>% matrix(ncol = k)
     is.star = TRUE
   }
-  if(is.star){
-    theta2 = mat[1,1]
-    theta1 = rowSums(mat)[1] - theta2
-  } else {
-    theta2 = mean(diag(mat))
-    theta1 = (rowSums(mat)[1] - theta2) %>% mean()
+  
+  if(isTRUE(common.mom) & isTRUE(common.net)){
+    if(is.star){
+      theta2 = mat[1,1]
+      theta1 = rowSums(mat)[1] - theta2
+    } else {
+      theta2 = mean(diag(mat))
+      theta1 = (rowSums(mat) - theta2) %>% mean()
+    }
+  } else if(isTRUE(common.mom)){
+    if(is.star){
+      theta2 = mat[1,1]
+      theta1 = rowSums(mat) - theta2
+    } else {
+      theta2 = mean(diag(mat))
+      theta1 = (rowSums(mat) - theta2) %>% mean()
+    }
   }
-    
   
   
-  Wbar = (mat - theta2*diag(k)) / theta1
+  
+  Wbar = diag(1/theta1, k) %*% (mat - theta2*diag(k))
   
   if(prod(!is.na(Wbar)) == 1)
     W.eig = eigen(Wbar)

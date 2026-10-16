@@ -27,7 +27,7 @@ of that file.
 The study runs non-interactively on one node, with one R worker per CPU.
 
 1. **Get the code** on the cluster: `git clone <repository url>` and `cd` into it.
-2. **Copy the input data**, because `results/` is not in git. For 20 nodes and `Tsec = 1000`, copy into `results/GrOU/W20/Tsec1000/`:
+2. **Copy the input data**, because `results/` is not in git. For 20 nodes and `Tsec = 1000`, copy into `results/GrOU/W20_70s/Tsec1000/`:
    `setting_info.RData`, `D1000_sampling_info.rds`, `D1000_rep10_ysampled.rds`.
    Alternatively set `run_sim=TRUE` to simulate there (about 5 GB of memory per replicate).
 3. **Install the R packages** once: load R (`module spider R` lists the versions), then `Rscript hpc/install_packages.R`.

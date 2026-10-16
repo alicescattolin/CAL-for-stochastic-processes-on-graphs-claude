@@ -72,8 +72,8 @@ source(here::here("functions/GVAR_functions.R"))               # mat_to_par()
 ## which fits
 compare_paths   <- NULL
 #   folders that contain the fits. NULL = every folder results/GrOU/W*/Tsec*
-#   e.g. here::here("results", "GrOU", "W20_sparse", "Tsec10000")
-#        here::here("results", "GrOU", c("W20", "W20_sparse"), "Tsec10000")
+#   e.g. here::here("results", "GrOU", "W20_88s", "Tsec10000")
+#        here::here("results", "GrOU", c("W20_70s", "W20_88s"), "Tsec10000")
 
 compare_pattern <- NULL
 #   regular expression: only the fits whose file name matches it are kept. NULL = all
@@ -86,9 +86,9 @@ compare_exclude <- NULL
 #   e.g. "_MEF"                  no unpenalised fits
 
 ## which fits are shown in the plots (the table always contains all the fits)
-plot_graphs  <- "W20"
+plot_graphs  <- "W20_70s"
 #   networks (names of the folders results/GrOU/<graph>); NULL = all
-#   e.g. c("W20", "W20_sparse")
+#   e.g. c("W20_70s", "W20_88s")
 plot_pattern <- "^D10000_rep10_"
 #   regular expression on the file name of the fit; NULL = all
 #   e.g. "rep50_"            the fits with 50 replicates

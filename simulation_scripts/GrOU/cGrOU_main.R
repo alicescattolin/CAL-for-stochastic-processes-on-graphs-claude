@@ -66,14 +66,14 @@ apply_cli <- function(settings) {
 # set to FALSE to skip a step (e.g. to refit with another method on the same
 # simulated data, or to redo the plots only)
 
-run_sim  <- TRUE    # TRUE: the 50 paths of the sparse network (B = 50) are not simulated yet;
+run_sim  <- TRUE    # TRUE: the 50 paths of the 88s network (B = 50) are not simulated yet;
                     # it takes a few seconds. The seeds are fixed per replicate, so running it
                     # again gives the same paths, and replicates 1-10 are the paths of the
                     # 10-replicate data set. Set it to FALSE after the first run to skip it.
                     # Already in results/:
-                    #   sparse network (graph_tag = "sparse"): Tsec = 10000, D10000, 10 replicates
-                    #   first network  (graph_tag = "")      : Tsec = 10000, D10000 (Delta = 1)
-                    #                                          and Tsec = 1000, D1000 (Delta = 0.1)
+                    #   88s network (graph_tag = "88s"): Tsec = 10000, D10000, 10 replicates
+                    #   70s network (graph_tag = "70s"): Tsec = 10000, D10000 (Delta = 1)
+                    #                                    and Tsec = 1000, D1000 (Delta = 0.1)
 run_fit  <- TRUE
 run_plot <- TRUE
 
@@ -91,15 +91,16 @@ nT    <- round(Tsec / delta)                      # number of simulated time poi
 
 ## graph  --------------------------------------------------------------------
 d <- 20                                           # number of nodes
-graph_tag <- "sparse"                             # which network with d nodes (graph_sim.R):
-#   ""        W_20nodes.csv         120 non-zero entries, 2 to 9 neighbours per node;
-#                                   off-diagonal entries of Q: 0.056 to 0.25
-#   "sparse"  W_20nodes_sparse.csv   50 non-zero entries, 1 to 4 neighbours per node;
-#                                   off-diagonal entries of Q: 0.125 to 0.5
-# Each network has its own results folder: results/GrOU/W20/ and results/GrOU/W20_sparse/
-graph_name <- paste0(d, if (nzchar(graph_tag)) paste0("_", graph_tag))
+graph_tag <- "88s"                                # which network with d nodes (graph_sim.R),
+                                                  # named by its sparsity (% of zero entries of W):
+#   "70s"  W_20nodes_70s.csv   120 non-zero entries, 2 to 9 neighbours per node;
+#                              off-diagonal entries of Q: 0.056 to 0.25
+#   "88s"  W_20nodes_88s.csv    50 non-zero entries, 1 to 4 neighbours per node;
+#                              off-diagonal entries of Q: 0.125 to 0.5
+# Each network has its own results folder: results/GrOU/W20_70s/ and results/GrOU/W20_88s/
+graph_name <- paste0(d, "_", graph_tag)
 W <- read.csv2(here::here("simulation_scripts", "graph",
-                          paste0("W_", d, "nodes", if (nzchar(graph_tag)) paste0("_", graph_tag), ".csv")),
+                          paste0("W_", d, "nodes_", graph_tag, ".csv")),
                sep = ",", dec = ".")
 W <- as.matrix(W)
 
@@ -215,10 +216,10 @@ scale_by_n <- TRUE                # scale on which lambda_grid is given, used by
 
 lambda_grid    <- 10^(seq(-6, -1.5, length.out = 10)) # Delta = 1, step_control = TRUE, scale_by_n = TRUE
 # 1e-6, 3.2e-6, 1e-5, 3.2e-5, 1e-4, 3.2e-4, 1e-3, 3.2e-3, 1e-2, 3.2e-2 (half a decade apart).
-# This grid was tuned on the first network (graph_tag = ""); it is kept for the sparse one,
+# This grid was tuned on the 70s network (graph_tag = "70s"); it is kept for the 88s one,
 # where it has not been tuned: check in *_selected.csv that the selected lambda is not at an
 # end of the grid.
-# First network: the last two values are for n.obs.stima = 1000; with the 8-value grid below,
+# 70s network: the last two values are for n.obs.stima = 1000; with the 8-value grid below,
 # CV selected its largest lambda (3.2e-3) in 7 of 10 replicates. At n.obs.stima = 5000 and
 # 10000 the 8-value grid was enough (selected lambda between 3.2e-6 and 1e-3):
 # lambda_grid    <- 10^(seq(-6, -2.5, length.out = 8))
