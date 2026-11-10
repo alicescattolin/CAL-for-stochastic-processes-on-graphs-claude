@@ -2358,6 +2358,32 @@ cGrOU_pred <- function(datas, gamma, Delta, R, vec.r = NULL){
   return(pred)
 }
 
+
+
+mOU_pred <- function(datas, Q, Delta, h = 1){
+  
+  #   *datas*   : [ d x nT ]   matrix    time series to predict one step ahead (see note below on
+  #                                      what to pass for out-of-sample forecasting)
+  #   *Q*       : [ q x q ]    matrix    dynamics matrix
+  #   *Delta*   : scalar                 time step size = 1 / sampling freq
+
+  # OUTPUT
+  #   [ d x (nT-1) ] matrix of one-step-ahead predictions, phi = expm(-Delta * Q)
+
+  
+  d  <- nrow(datas)
+  nT <- ncol(datas)
+  
+  phi <- expm(- Delta*h * Q) %>% as.matrix()
+  
+  pred <- matrix(NA, nrow = d, ncol = nT)
+  for(t in (h+1):nT)
+    pred[,t] <- phi %*% datas[,(t-h)]
+  
+  return(pred[,-(1:h)])
+}
+
+
 GrOU_residuals <- function(datas, pred) {
   
   #   *datas*       : [ n x nT ] matrix    observed time series

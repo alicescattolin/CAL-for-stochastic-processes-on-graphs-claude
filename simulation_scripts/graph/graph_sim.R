@@ -69,15 +69,19 @@ sparsity = 80
 W = rW(n, adj = TRUE, sparsity = sparsity, seed = 1)
 rownames(W) <- colnames(W) <- paste0("",1:n)
 
+write.csv(W,
+          file = here("simulation_scripts", "graph", paste0("W_",n,"nodes_", sparsity, "s.csv")),
+          row.names = FALSE, col.names = FALSE)
+
 
 # plot graph --------------------------------------------------------------
 
 graph <- graph_from_adjacency_matrix(W, mode = "undirected", weighted = TRUE)
-pdf(here("simulation_scripts", "graph", "graph_10nodes.pdf"), width = 8, height = 6)
+#pdf(here("simulation_scripts", "graph", paste0("W_",n,"nodes_", sparsity, "s.pdf")), width = 8, height = 6)
 plot.igraph(graph, main = "Graph structure",
             vertex.color = "#D8D0F0",
             vertex.size = 10)
-dev.off()
+#dev.off()
 
 graph <- as_tbl_graph(W)
 
@@ -120,7 +124,7 @@ ggraph(graph, layout = "stress") +
   )
 
 ggsave(
-  filename = here("simulation_scripts", "graph", paste0("network_",n,"nodes_70s.pdf")),    # or .svg, .png
+  filename = here("simulation_scripts", "graph", paste0("W_",n,"nodes_", sparsity, "s.pdf")),    
   width = 7,
   height = 7,
   dpi = 300                         # only matters for .png

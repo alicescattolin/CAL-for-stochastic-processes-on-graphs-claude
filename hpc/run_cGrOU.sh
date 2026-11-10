@@ -15,7 +15,7 @@
 # continues from the replicates already saved (restart_fit = FALSE in cGrOU_main.R).
 #
 # Before the first run (see README.md, section "Running on a cluster"):
-#   - copy the input data to results/GrOU/W<d>_<graph_tag>/Tsec<Tsec>/ (results/ is not in git)
+#   - copy the input data to results/GrOU/nodes<d>_<graph_tag>/Tsec<Tsec>/ (results/ is not in git)
 #   - install the R packages in your personal library
 #   - check the three lines marked ADAPT below
 

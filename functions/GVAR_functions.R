@@ -858,6 +858,80 @@ GVAR_pred = function(datas, psi, lap, slag, tlag){
 
 
 
+VAR_pred = function(datas, Q, tlag = 1){
+
+  #  INPUTS
+  #   *datas*       : [ d x nT ]           matrix    observed time series, *d* nodes and *nT* time points
+  #   *psi*         : [ d x d x tlag ]     array     coefficient matrices    
+  #   *tlag*        : scalar                         maximum time lag (P)
+
+  
+  ## OUTPUT
+  #   *pred*        : [ d x (nT - tlag) ]  matrix    predictions
+  
+  d = dim(datas)[1]
+  nT = dim(datas)[2]
+
+  # build matrix coef
+  A = matrix(Q, nrow = d, ncol = tlag*d)
+  
+  
+  pred <- matrix(NA, nrow = d, ncol = nT)
+  for(t in (tlag+1):nT)
+    pred[,t] = A %*% c(datas[,(t-1):(t-tlag)])
+  
+  return(pred[,-(1:tlag)])
+}
+
+
+VAR_t_forecast <- function(datas_last_observed, Q, h = 1, tlag = 1){
+  
+  #  compute the h-step ahead forecast from a specific time point
+  
+  #  INPUTS
+  #   *datas_last_observed*       : [ d x tlag ]           matrix    last tlag timepoints of the observed time series
+  #   *Q*                         : [ d x d x tlag ]       array     coefficient matrices    
+  #   *tlag*                      : scalar                           maximum time lag (P)
+  
+  d = dim(datas_last_observed)[1]
+  
+  # build matrix coef
+  A = matrix(Q, nrow = d, ncol = tlag*d)
+  
+  
+  forecast <- matrix(NA, nrow = d, ncol = (h+tlag))
+  forecast[,1:tlag] <- datas_last_observed
+  for(t in (tlag+1):(tlag+h))
+    forecast[,t] = A %*% c(forecast[,(t-1):(t-tlag)])
+  
+  return(forecast[,-(1:tlag), drop = FALSE])
+  
+}
+
+
+VAR_forecast <- function(datas, Q, h = 1, tlag = 1){
+
+  #  INPUTS
+  #   *datas*       : [ d x nT ]           matrix    observed time series, *d* nodes and *nT* time points
+  #   *Q*                         : [ d x d x tlag ]       array     coefficient matrices    
+  #   *tlag*                      : scalar                           maximum time lag (P)
+  
+  
+  d = dim(datas)[1]
+  nT = dim(datas)[2]
+  forecast <- matrix(NA, nrow = d, ncol = nT)
+  for(t in (tlag+h):nT){
+    
+    f_t <- VAR_t_forecast(datas[,(t-h):(t-h-tlag+1), drop = FALSE],
+                                   Q = Q, h = h, tlag = tlag)
+    forecast[,t] <- f_t[,h]
+  }
+  
+  return(forecast[,-(1:(tlag+h-1))])
+}
+
+
+
 # MSE - general -----------------------------------------------------------
 
 mse.row <- function(true, fitted, root.norm = FALSE){

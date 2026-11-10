@@ -35,10 +35,10 @@ if (!exists("Tsec")) Tsec <- 100
 if (!exists("d"))    d <- 20
 
 ## outputs path
-if (!exists("graph_tag")) graph_tag <- "70s" # which network with d nodes (its sparsity), see cGrOU_main.R
+if (!exists("graph_tag")) graph_tag <- "s70" # which network with d nodes (its sparsity), see cGrOU_main.R
 if (!exists("out_path"))
   out_path <- here::here("results", "GrOU",
-                         paste0("W", d, "_", graph_tag),
+                         paste0("nodes", d, "_", graph_tag),
                          paste0("Tsec", Tsec))
 
 ## load setting info: Tsec, delta, nT, W, d, theta0, Q, R, gamma0, q, sigmaeps

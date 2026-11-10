@@ -71,9 +71,9 @@ source(here::here("functions/GVAR_functions.R"))               # mat_to_par()
 
 ## which fits
 compare_paths   <- NULL
-#   folders that contain the fits. NULL = every folder results/GrOU/W*/Tsec*
-#   e.g. here::here("results", "GrOU", "W20_88s", "Tsec10000")
-#        here::here("results", "GrOU", c("W20_70s", "W20_88s"), "Tsec10000")
+#   folders that contain the fits. NULL = every folder results/GrOU/<graph>/Tsec*
+#   e.g. here::here("results", "GrOU", "nodes20_s88", "Tsec10000")
+#        here::here("results", "GrOU", c("nodes20_s70", "nodes20_s88"), "Tsec10000")
 
 compare_pattern <- NULL
 #   regular expression: only the fits whose file name matches it are kept. NULL = all
@@ -86,9 +86,9 @@ compare_exclude <- NULL
 #   e.g. "_MEF"                  no unpenalised fits
 
 ## which fits are shown in the plots (the table always contains all the fits)
-plot_graphs  <- "W20_70s"
+plot_graphs  <- "nodes20_s70"
 #   networks (names of the folders results/GrOU/<graph>); NULL = all
-#   e.g. c("W20_70s", "W20_88s")
+#   e.g. c("nodes20_s70", "nodes20_s88")
 plot_pattern <- "^D10000_rep10_"
 #   regular expression on the file name of the fit; NULL = all
 #   e.g. "rep50_"            the fits with 50 replicates
@@ -130,7 +130,7 @@ rate_stat    <- match.arg(rate_stat,    c("mean", "mode"), several.ok = TRUE)
 # files -------------------------------------------------------------------
 
 if (is.null(compare_paths))
-  compare_paths <- Sys.glob(here::here("results", "GrOU", "W*", "Tsec*"))
+  compare_paths <- Sys.glob(here::here("results", "GrOU", "*", "Tsec*"))
 
 # a fit is "D<1/freq>_rep<B>_nobs<n>_<...>.rds"; the other .rds of a results folder (sampled
 # series, fine-grid paths, sampling info, checkpoints) are never read
