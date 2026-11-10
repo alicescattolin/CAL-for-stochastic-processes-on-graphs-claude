@@ -5,6 +5,26 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ---
 
+## 2026-11-10
+
+### 22. `fMRI_functions.R`: brain plot of one value per Yeo-17 network
+
+Files: `functions/fMRI_functions.R` (new).
+
+Surface plot of the Schaefer 2018 400-parcel / 17-network atlas (ggsegSchaefer, ggsegverse release), each parcel coloured by the value of its network, network borders outlined, layout rows = hemisphere, columns = view, with view and hemisphere titles.
+
+- `brain_yeo_template(atlas = NULL, hemi_order, view_order, gap, eps_rel)`: geometry, computed once and reused. Reads the atlas as sf (`ggseg.formats::atlas_sf()`), takes the network from the parcel label, keeps the views that contain network parcels, merges the parcels of each network (per hemisphere and view) into one outline, and moves each hemisphere x view block into a grid cell. Before the union the parcels are enlarged by `eps_rel` x (atlas width) and the result shrunk back by the same amount: without this the small gaps between neighbouring parcels show as dots inside the network outlines.
+- `plot_brain_yeo(y, net.names, template, ...)`: `y[i]` is the value of network `net.names[i]`. Numeric `y`: colour scale `"diverging"` (blue - white - red with white at `midpoint`, as `heatmap_Wbar()`), `"sequential"` or `"viridis"`, optional common `limits`. Character / factor `y`: one colour per level, optional `colours` (e.g. network membership with the Yeo colours). Networks not in `net.names` and non-network geometry are drawn in `na_col`.
+- Internal helpers `.yeo_grid_offsets()`, `.yeo_shift()`.
+
+Needs ggplot2 >= 3.5 (`legend.title.position`), sf, ggsegSchaefer, ggseg.formats.
+
+**Checks done**
+
+- Not run as a function. Built from the step-by-step code run interactively on the Schaefer 17 / 400 atlas (network membership plot, 2 x 4 grid, network outlines without dots, view / hemisphere titles).
+
+---
+
 ## 2026-10-08
 
 ### 21. `cv_cal_mef()`: argument `sign_constraint`
