@@ -336,7 +336,7 @@ GrOU_ls <- function(theta, datas, Delta, Abar){
   return(sum(vec))
 }
 
-fn<- function(theta, datas, Delta, Abar, norm = TRUE, log_norm = FALSE){
+fn <- function(theta, datas, Delta, Abar, norm = TRUE, log_norm = FALSE){
   
   #   *theta*       : [ 2 x 1 ]  vector    theta = c(theta_1, theta_2)
   #   *datas*       : [ k x nT ] matrix    observed time series
@@ -395,7 +395,35 @@ fn_2 = function(theta1, theta2, datas, Delta, Abar, norm = TRUE){
 #
 #    cal_mef_admm() : constrained+penalized and constrained+adaptive (when weights = TRUE).
 
-constrained_mef <- function(gamma, datas, Delta, R, vec.r=0, fast = TRUE){
+
+expm_frechet <- function(X, E) {
+  #   *X*, *E* : [ d x d ] matrices
+  #
+  # OUTPUT
+  #   [ d x d ] matrix L(X; E): the derivative of the matrix exponential at X in the direction E,
+  #   i.e. expm(X + h E) = expm(X) + h L(X; E) + o(h). It is the upper-right block of
+  #   expm( [ X  E ; 0  X ] ). When X and E commute it reduces to E %*% expm(X).
+  
+  d <- nrow(X)
+  Z <- matrix(0, d, d)
+  
+  B <- rbind(cbind(X, E), cbind(Z, X))
+  as.matrix(expm(B))[1:d, (d + 1):(2 * d), drop = FALSE]
+}
+
+
+# second Frechet derivative  L2(X; E, F) = d/dt L(X + tF, E) |_{t=0}
+expm_frechet2 <- function(X, E, F) {
+  d <- nrow(X)
+  Z <- matrix(0, d, d)
+  
+  B  <- rbind(cbind(X, E), cbind(Z, X))      # exp(B) has L(X, E) in its upper-right block
+  BF <- rbind(cbind(F, Z), cbind(Z, F))      # X -> X + tF  moves  B -> B + t BF
+  expm_frechet(B, BF)[1:d, (d + 1):(2 * d), drop = FALSE]
+}
+
+
+constrained_mef <- function(gamma, datas, Delta, R, vec.r=0, fast = TRUE, frechet = TRUE){
   
   # INPUTS
   #   *gamma*       : [ q x 1 ]    vector    unconstrained parameters
@@ -403,11 +431,35 @@ constrained_mef <- function(gamma, datas, Delta, R, vec.r=0, fast = TRUE){
   #   *Delta*       : scalar                 time step size = 1 / sampling freq
   #   *R*           : [ k^2 x q ]  matrix    matrix of parameter constraints
   #   *vec.r*       : [ k^2 x 1 ]  vector    vector of parameter shift ; default is zero
+  #   *frechet*     : logical                derivative of Phi = expm(-Delta Q) used in the weights.
+  #                                          TRUE (default): exact derivative (Frechet derivative
+  #                                          of the matrix exponential),
+  #                                            G_n = Delta * R' vec( L(-Delta Q'; N) ),
+  #                                          N = sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}', L = expm_frechet().
+  #                                          G_n is then exactly the gradient of the least-squares
+  #                                          criterion
+  #                                            S(gamma) = 0.5 * sum_t || Y_t - Phi(gamma) Y_{t-1} ||^2,
+  #                                          the same as cgrou_ls_tools()$grad.
+  #                                          FALSE: first-order approximation dPhi/dgamma_j ~
+  #                                          -Delta R_j Phi (R_j = matrix(R[, j])), i.e.
+  #                                            G_n = Delta * R' vec( N Phi' ).
+  #                                          This is the original estimating function: use it to
+  #                                          reproduce fits computed before 2026-11-20. The two agree
+  #                                          to first order in Delta,
+  #                                            L(-Delta Q'; N) = N Phi' + O(Delta),
+  #                                          exactly when every R_j commutes with Q.
+  #   *fast*        : logical                frechet = FALSE only. TRUE (default): matrix form;
+  #                                          FALSE: the original loop over t (same result, slower).
+  #                                          Ignored when frechet = TRUE.
+  #
+  # NOTE: the Jacobian of the default (exact) G_n is compute_jac_mat(..., compute = "exact")
+  #   (its default); compute = "commute_fast" / "commute_base" give the original first-order
+  #   Jacobian, which goes with frechet = FALSE.
   #
   # OUTPUT
-  #   [ q x 1 ] vector: the martingale estimating function evaluated at gamma (its root in gamma
-  #   is the unconstrained MEF estimator; cal_mef_admm()/mef_gauss_newton() solve a penalized /
-  #   constrained version of the same equation).
+  #   [ q x 1 ] vector: the martingale estimating function G_n evaluated at gamma (its root in
+  #   gamma is the unconstrained MEF estimator; cal_mef_admm()/mef_gauss_newton() solve a
+  #   penalized / constrained version of the same equation).
     
   k = dim(datas)[1]
   nT = dim(datas)[2]
@@ -422,7 +474,13 @@ constrained_mef <- function(gamma, datas, Delta, R, vec.r=0, fast = TRUE){
   cond.exp = phi %*% datas[,1:(nT-1)]
   cond.res = datas[,(2:nT)] - cond.exp
   
-  if(!fast){
+  if(frechet){
+    # exact derivative of Phi = expm(-Delta Q):  dPhi = -Delta * L(-Delta Q; dQ)
+    N <- tcrossprod(cond.res, datas[, 1:(nT-1), drop = FALSE])   # k x k, sum_t res_t Y_{t-1}'
+    M <- expm_frechet(- Delta * t(Q), N)                         # k x k, replaces N Phi'
+    fn_vec <- Delta * crossprod(R, as.vector(M))
+  } else if(!fast){
+    # exact if mat(R_j) and Q commute for all j = 1,...,q.
     cond.res = cbind(rep(0, k), cond.res)
     
     # compute the weights
@@ -435,6 +493,7 @@ constrained_mef <- function(gamma, datas, Delta, R, vec.r=0, fast = TRUE){
     })
     fn_vec = rowSums(f)
   } else {
+    # exact if mat(R_j) and Q commute for all j = 1,...,q.
     M <- tcrossprod(cond.res, cond.exp)         # k x k, replaces R.mat + the sapply loop
     fn_vec <- Delta * crossprod(R, as.vector(M))
   }
@@ -470,6 +529,8 @@ loss_cmef <- function(gamma, Y, Delta, R, vec.r = NULL, norm = TRUE, log_norm = 
   else return(fn_l2norm)
 }
 
+
+
 apply_IC <- function(Rmat, C, d) {
   #   *Rmat*   : [ d^2 x N ] matrix   N columns, each the column-major vectorization of a d x d matrix
   #   *C*      : [ d x d ]   matrix   left-multiplier
@@ -503,16 +564,44 @@ apply_DI <- function(Rmat, D, d) {
   matrix(RDarr, nrow = d^2, ncol = N)
 }
 
-compute_jac_mat <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0, compute = "fast"){
+compute_jac_mat <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0,
+                            compute = c("exact", "exact_B2", "commute_fast", "commute_base")){
   #   *gamma*    : [ q x 1 ]    vector    unconstrained parameters
   #   *Y*        : [ d x nT ]   matrix    observed time series
   #   *Delta*    : scalar                 time step size = 1 / sampling freq
   #   *R*        : [ d^2 x q ]  matrix    matrix of parameter constraints
   #   *R_sparse* : sparse matrix; if NULL, the dense matrix is used
   #   *vec.r*    : NULL or [ d^2 x 1 ]     vector of parameter shift; default is zero
-  #   *compute*  : "fast" (default) or "base" -- both should return the same [ q x q ] matrix;
-  #                "base" is the direct double loop (slower, useful to sanity-check "fast" on a
-  #                small example), "fast" avoids explicit Kronecker products via apply_IC/apply_DI.
+  #   *compute*  : "exact" (default), "exact_B2", "commute_fast" or "commute_base".
+  #                "exact": Jacobian of constrained_mef(..., frechet = TRUE), with the exact first
+  #                  and second derivatives of Phi = expm(-Delta Q). Notation of the notes, with
+  #                  Sigma_{L,Delta} = I:
+  #                    dPhi / dgamma_i              = - Delta   M_i,    M_i  = L (X; R_i),
+  #                    d^2 Phi / dgamma_k dgamma_i  =   Delta^2 M_ki,   M_ki = L2(X; R_i, R_k) = M_ik,
+  #                  X = -Delta Q, R_i = matrix(R[, i]), L = expm_frechet(), L2 = expm_frechet2();
+  #                    J_n = Delta^2 { (I_q x vec(D_n))' B_2  -  B_1' (C_n' x I_d) B_1 },
+  #                    B_1 = [ vec(M_1), ..., vec(M_q) ]          [ d^2 x q ]
+  #                    B_2 = blocks vec(M_ik), block (i, k)       [ q d^2 x q ]
+  #                    D_n = sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}',  C_n = sum_t Y_{t-1} Y_{t-1}'.
+  #                  Entry (i, k): Delta^2 { < M_ik, D_n > - < M_i, M_k C_n > },  <A, B> = sum(A * B).
+  #                  The function returns -J_n: J_n is the Jacobian of the score -grad S, while
+  #                  constrained_mef() = +grad S, S(gamma) = 0.5 sum_t ||Y_t - Phi Y_{t-1}||^2, so the
+  #                  returned matrix is the Hessian of S (symmetric).
+  #                  B_2 (q^2 second derivatives) is not built: (I_q x vec(D_n))' B_2 is computed
+  #                  row by row through  < M_ik, D_n > = < R_k, A_i >,  A_i = L2(X'; D_n, R_i'),
+  #                  so one expm_frechet2() (4d x 4d exponential) and one expm_frechet() (2d x 2d)
+  #                  per column of R.
+  #                "exact_B2": the same matrix, with B_2 built explicitly as in the formula
+  #                  (q^2 / 2 calls of expm_frechet2(), memory q d^2 x q): small examples only, to
+  #                  check "exact".
+  #                "commute_fast", "commute_base": the original Jacobian (called "fast" and "base"
+  #                  before 2026-11-20), first-order rule dPhi / dgamma_i ~ - Delta M_i Phi, exact
+  #                  when M_i commutes with Q (hence the name); Jacobian of
+  #                  constrained_mef(..., frechet = FALSE) under that rule. Both return the same
+  #                  matrix: "commute_base" is the direct double loop (slower, useful to
+  #                  sanity-check "commute_fast" on a small example), "commute_fast" avoids explicit
+  #                  Kronecker products via apply_IC/apply_DI. Use them to reproduce fits computed
+  #                  before 2026-11-20.
   #
   # OUTPUT
   #   [ q x q ] matrix: the Jacobian of constrained_mef(gamma, Y, Delta, R, vec.r) with respect to gamma.
@@ -520,6 +609,7 @@ compute_jac_mat <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0, comp
   d = nrow(Y)
   nT = ncol(Y)
   q = length(gamma)
+  compute <- match.arg(compute)
   
   # build phi
   kappa = (R %*% gamma)[,,drop = TRUE] + vec.r
@@ -527,18 +617,54 @@ compute_jac_mat <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0, comp
   phi <- expm(- Delta * Q) %>% as.matrix()
   
   
-  #Xlag <- Y[, 1:(nT-1)]            
-  #ybold <- Y[, 2:nT]
-  #PhiXlag <- phi %*% Xlag
-  #resid    <- ybold - PhiXlag
-  
-  
   # compute cond.expectation and residuals
   cond.exp = phi %*% Y[,1:(nT-1)]
   cond.res = Y[,(2:nT)] - cond.exp
 
+  if(compute %in% c("exact", "exact_B2")){
+    X   <- - Delta * Q
+    Y0  <- Y[, 1:(nT-1), drop = FALSE]
+    D_n <- tcrossprod(cond.res, Y0)                      # sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}'
+    C_n <- tcrossprod(Y0)                                # sum_t Y_{t-1} Y_{t-1}'
+    R_mat <- function(i) matrix(R[, i], nrow = d)        # R_i
+
+    # B_1 = [ vec(M_1), ..., vec(M_q) ],  M_i = L(X; R_i) = - dPhi/dgamma_i / Delta
+    B_1 <- matrix(0, d^2, q)
+    for(i in 1:q)
+      B_1[, i] <- as.numeric(expm_frechet(X, R_mat(i)))
+
+    # second term: B_1' (C_n' x I_d) B_1,  entry (i, k) = < M_i, M_k C_n >
+    # ((C_n' x I_d) vec(M_k) = vec(M_k C_n) = apply_DI(B_1, C_n, d)[, k])
+    term2 <- crossprod(B_1, apply_DI(B_1, C_n, d))
+
+    # first term: (I_q x vec(D_n))' B_2,  entry (i, k) = < M_ik, D_n >
+    if(compute == "exact_B2"){
+      # B_2 built explicitly: block (i, k) = vec(M_ik), M_ik = L2(X; R_i, R_k) = M_ki
+      B_2 <- matrix(0, q * d^2, q)
+      for(i in 1:q){
+        for(k in i:q){
+          M_ik <- as.numeric(expm_frechet2(X, R_mat(i), R_mat(k)))
+          B_2[(i - 1) * d^2 + 1:d^2, k] <- M_ik
+          B_2[(k - 1) * d^2 + 1:d^2, i] <- M_ik
+        }
+      }
+      term1 <- as.matrix(crossprod(Matrix::kronecker(Matrix::Diagonal(q), Matrix::Matrix(as.numeric(D_n))), B_2))
+    } else {
+      # without B_2: < M_ik, D_n > = < R_k, A_i >,  A_i = L2(X'; D_n, R_i')
+      # (Hessian-vector product of gamma -> < expm(X), D_n >; one L2 per i instead of q)
+      A <- matrix(0, d^2, q)
+      for(i in 1:q)
+        A[, i] <- as.numeric(expm_frechet2(t(X), D_n, t(R_mat(i))))
+      term1 <- if(is.null(R_sparse)) crossprod(A, R) else as.matrix(crossprod(A, R_sparse))
+    }
+
+    J_n <- Delta^2 * (term1 - term2)
+    J_n <- (J_n + t(J_n)) / 2                            # symmetric up to rounding
+    return(- J_n)                                        # Jacobian of constrained_mef() = + grad S
+  }
+
   
-  if(compute == "base"){
+  if(compute == "commute_base"){
   Jac = matrix(NA, nrow = q, ncol = q)
   
   for(i in 1:q){
@@ -559,7 +685,7 @@ compute_jac_mat <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0, comp
   }
   
   
-  if(compute == "fast"){
+  if(compute == "commute_fast"){
     C <- cond.res %*% t(cond.exp)
     D <- cond.exp %*% t(cond.exp)
     
@@ -579,7 +705,7 @@ compute_jac_mat <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0, comp
 
 d_loss_mef_constrained <- function(gamma, Y, Delta, R, vec.r=0,
                                    return.grad = TRUE, log_norm = FALSE,
-                                   compute.jac = "fast"){
+                                   compute.jac = "commute_fast"){
   
   
   
@@ -688,18 +814,7 @@ gamma_update <- function(gamma_k, J_k, resid_k, R, RtR = NULL,
 
 }
 
-expm_frechet <- function(X, E) {
-  #   *X*, *E* : [ d x d ] matrices
-  #
-  # OUTPUT
-  #   [ d x d ] matrix L(X; E): the derivative of the matrix exponential at X in the direction E,
-  #   i.e. expm(X + h E) = expm(X) + h L(X; E) + o(h). It is the upper-right block of
-  #   expm( [ X  E ; 0  X ] ). When X and E commute it reduces to E %*% expm(X).
 
-  d <- nrow(X)
-  big <- rbind(cbind(X, E), cbind(matrix(0, d, d), X))
-  as.matrix(expm(big))[1:d, (d + 1):(2 * d), drop = FALSE]
-}
 
 cgrou_ls_tools <- function(Y, R, R_sparse = NULL, vec.r = 0, Delta) {
   # Building blocks of the least-squares criterion

@@ -5,6 +5,52 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ---
 
+## 2026-11-20
+
+### 23. `constrained_mef()`, `compute_jac_mat()`: exact derivative of the matrix exponential
+
+Files: `functions/GrOU_functions_reorganized.R` (`constrained_mef()`, `compute_jac_mat()`, `d_loss_mef_constrained()`; `expm_frechet()` and the new `expm_frechet2()` moved to the top of the estimation section).
+
+**Problem.** `constrained_mef()` and `compute_jac_mat()` used the first-order rule `dPhi/dgamma_i ~ -Delta M_i Phi` (`M_i = matrix(R[, i])`, `Phi = expm(-Delta Q)`) for the derivative of the matrix exponential. The exact derivative is `-Delta L(-Delta Q; M_i)` (`L` = Frechet derivative, `expm_frechet()`). The two agree to first order in `Delta` and are equal only when `M_i` commutes with `Q`. At `Delta = 1`, the old estimating function was 25% off the gradient of the least-squares criterion `S(gamma) = 0.5 * sum_t ||Y_t - Phi Y_{t-1}||^2` (4-node ring, see Checks).
+
+**`constrained_mef()`: new argument `frechet` (default `TRUE`).**
+- `TRUE`: `G_n = Delta * R' vec(L(-Delta Q'; N))`, `N = sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}'`. This is exactly `grad S`, the same as `cgrou_ls_tools()$grad`. `fast` is ignored.
+- `FALSE`: the original `G_n = Delta * R' vec(N Phi')`. `fast` keeps its meaning (matrix form or loop over t, same result).
+
+**`compute_jac_mat()`: new option `compute = "exact"` (default); `"fast"` and `"base"` renamed `"commute_fast"` and `"commute_base"`.**
+- `"exact"`: Jacobian of the exact `G_n`, written in the notation of the notes (`Sigma_{L,Delta} = I`). With `X = -Delta Q`, `R_i = matrix(R[, i])`, `dPhi/dgamma_i = -Delta M_i`, `M_i = L(X; R_i)`, and `d^2 Phi/dgamma_k dgamma_i = Delta^2 M_ki`, `M_ki = L2(X; R_i, R_k)` (`expm_frechet2()`):
+  `J_n = Delta^2 { (I_q x vec(D_n))' B_2 - B_1' (C_n' x I_d) B_1 }`,
+  `B_1 = [vec(M_1), ..., vec(M_q)]` (d^2 x q), `B_2` with block (i, k) = `vec(M_ik)` (q d^2 x q), `D_n = sum_t res_t Y_{t-1}'`, `C_n = sum_t Y_{t-1} Y_{t-1}'`.
+  The function returns `-J_n`: `J_n` is the Jacobian of the score `-grad S`, while `constrained_mef()` is `+grad S`, so the returned matrix is the Hessian of `S` (symmetric).
+  `B_2` is not built: the first term is computed through `<M_ik, D_n> = <R_k, L2(X'; D_n, R_i')>`, one `expm_frechet2()` (a 4d x 4d exponential) and one `expm_frechet()` (2d x 2d) per column of `R`, instead of q^2 / 2 second derivatives. The result is symmetrised.
+- `"exact_B2"`: the same matrix with `B_2` built explicitly, as in the formula. Slow and memory-hungry (q d^2 x q); for checking `"exact"` on small examples.
+- `"commute_fast"`, `"commute_base"`: the original Jacobian (first-order rule), unchanged. The old names `"fast"` and `"base"` now stop with an error (`match.arg()`).
+- `d_loss_mef_constrained()`: default `compute.jac = "commute_fast"` (was `"fast"`).
+
+**Effect on existing results.** The defaults are now the exact versions, so every call that does not set `frechet` / `compute` changes: `loss_cmef()`, `d_loss_mef_constrained()` (still with the old Jacobian, see above), `mef_gauss_newton()` and `cal_mef_admm()` with `step_control = FALSE`. The estimator (root of `G_n`) changes slightly, by `O(Delta)`; the Jacobian only changes the Newton steps. To reproduce fits computed before this entry: `frechet = FALSE` and `compute = "commute_fast"`. Fits with `step_control = TRUE` do not use either function and are unchanged.
+
+**Speed.** `"exact"` is much slower than `"commute_fast"`: 0.84 s against 0.005 s per call with 20 nodes and q = 57; a few seconds per call is expected with q around 360. With `step_control = FALSE` the Jacobian is computed at every iteration of `mef_gauss_newton()` and `cal_mef_admm()`.
+
+**Checks done** (R 4.5.x in Claude's workspace, functions taken from this file; 4-node ring, constant diagonal + free edges, 500 observations simulated with `c_grou_sim_sampled()`; relative max error)
+
+| | `Delta = 0.1` | `Delta = 1` |
+|---|---|---|
+| `constrained_mef(frechet = TRUE)` vs numerical gradient of `S` | 4e-10 | 7e-10 |
+| `constrained_mef(frechet = FALSE)` vs numerical gradient of `S` | 1.6e-2 | 0.25 |
+| `constrained_mef(frechet = TRUE)` vs `cgrou_ls_tools()$grad` | 1e-14 | 4e-15 |
+| `compute_jac_mat("exact")` vs numerical Jacobian of `constrained_mef()` | 1e-10 | 1e-10 |
+| `compute_jac_mat("exact_B2")` vs the same | 1e-10 | 1e-10 |
+| `compute_jac_mat("commute_fast")` vs the same | 4e-2 | 0.38 |
+
+`"exact"` and `"exact_B2"` agree to 1e-16; `"exact"` with sparse `R` (`R_sparse`) gives the same matrix as with dense `R`. Not run inside `mef_gauss_newton()` / `cal_mef_admm()` or on the simulation study.
+
+**Open points (not changed)**
+- `"commute_fast"` and `"commute_base"` do not return the same matrix, contrary to their documentation. They differ in the residual term: `"commute_base"` has `-<M_i M_k Phi y, res>` (the derivative under the first-order rule), `"commute_fast"` has `+<M_i M_k' Phi y, res>`. Against a numerical Jacobian of `constrained_mef(frechet = FALSE)`: 6.5e-3 / 3.7e-2 (`"commute_fast"`) and 7.3e-4 / 5.4e-3 (`"commute_base"`) at `Delta = 0.01` / `0.1`. Already there before this entry.
+- The documentation of `mef_gauss_newton()` still says that `constrained_mef()` uses `N Phi'`.
+- `cal_mef_admm()` calls `compute_jac_mat()` without `vec.r`; `d_loss_mef_constrained()` passes `vec.r` by position, so it is taken as `R_sparse`.
+
+---
+
 ## 2026-11-10
 
 ### 22. `fMRI_functions.R`: brain plot of one value per Yeo-17 network
