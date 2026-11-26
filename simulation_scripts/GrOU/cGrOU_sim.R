@@ -40,7 +40,7 @@ load(file.path(out_path, "setting_info.RData"))
 if (!exists("B")) B <- 100                   # number of simulations
 
 ## sampling
-if (!exists("sampling_freq_on_sim"))    sampling_freq_on_sim <- 1/100      # options: 1/10, 1/100, 1/1000
+if (!exists("sampling_freq_on_sim"))    sampling_freq_on_sim <- 1/10000      # options: 1/10, 1/100, 1/1000
 
 ## how the sampled paths are generated
 ##   "fine_grid" : simulate every point of the fine grid (step delta), then keep one point

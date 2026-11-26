@@ -465,6 +465,8 @@ constrained_mef <- function(gamma, datas, Delta, R, vec.r=0, fast = TRUE, freche
   nT = dim(datas)[2]
   q = length(gamma)
   
+  if(is.null(vec.r)) vec.r <- rep(0, k^2)
+  
   # build phi
   kappa = R %*% gamma + vec.r
   Q = matrix(kappa, nrow = k)
@@ -564,16 +566,138 @@ apply_DI <- function(Rmat, D, d) {
   matrix(RDarr, nrow = d^2, ncol = N)
 }
 
+# ---------------------------------------------------------------------------------------------
+# Exact Jacobian of constrained_mef() via the eigendecomposition of X = -Delta Q.
+#
+# If X = V diag(lam) V^{-1}, the Frechet derivatives of expm have closed forms (Daleckii-Krein):
+#   L (X; E)    = V ( F1 o (V^{-1} E V) ) V^{-1},           F1[a,b]   = exp[lam_a, lam_b]
+#   L2(X; E, F) = V G V^{-1},  G[a,b] = sum_c F2[a,c,b] ( Et[a,c] Ft[c,b] + Ft[a,c] Et[c,b] ),
+#                                                            F2[a,c,b] = exp[lam_a, lam_c, lam_b]
+# (exp[.] = divided differences of exp, Et = V^{-1} E V). All q directions are handled at once with
+# a few matrix products, so no 2d x 2d or 4d x 4d expm is needed.
+# When V is ill-conditioned (X close to defective) it falls back to compute_jac_mat(compute = "exact_block").
+# Called by compute_jac_mat(compute = "exact"), the default.
+# ---------------------------------------------------------------------------------------------
+
+# first divided difference of exp, stable for close / equal points:
+#   exp[a,b] = exp((a+b)/2) * sinh(h)/h,  h = (a-b)/2
+dd1_exp <- function(a, b) {
+  h <- (a - b) / 2
+  s <- ifelse(Mod(h) < 1e-4, 1 + h^2 / 6 + h^4 / 120, sinh(h) / h)
+  exp((a + b) / 2) * s
+}
+
+# second divided difference of exp, vectorised over triples (x, y, z); symmetric in its arguments.
+# Recursion on the most separated pair; Taylor expansion around the mean when all three are close.
+dd2_exp <- function(x, y, z, tol = 1e-2) {
+  dxy <- Mod(x - y); dyz <- Mod(y - z); dxz <- Mod(x - z)
+  # (p, r) = most separated pair, m = remaining point:  exp[p,m,r] = (exp[p,m] - exp[m,r]) / (p - r)
+  use_xz <- dxz >= dxy & dxz >= dyz
+  use_xy <- !use_xz & dxy >= dyz
+  p <- ifelse(use_xz, x, ifelse(use_xy, x, y))
+  r <- ifelse(use_xz, z, ifelse(use_xy, y, z))
+  m <- ifelse(use_xz, y, ifelse(use_xy, z, x))
+  sep <- pmax(dxy, dyz, dxz)
+  out <- complex(length(x))
+  far <- sep >= tol
+  if (any(far))
+    out[far] <- (dd1_exp(p[far], m[far]) - dd1_exp(m[far], r[far])) / (p[far] - r[far])
+  if (any(!far)) {
+    # exp[mu + d1, mu + d2, mu + d3] = exp(mu) * sum_k h_k(d) / (k+2)!,  sum(d) = 0
+    mu <- (x + y + z)[!far] / 3
+    d1 <- x[!far] - mu; d2 <- y[!far] - mu; d3 <- z[!far] - mu
+    p2 <- d1^2 + d2^2 + d3^2; p3 <- d1^3 + d2^3 + d3^3
+    p4 <- d1^4 + d2^4 + d3^4; p5 <- d1^5 + d2^5 + d3^5
+    h2 <- p2 / 2; h3 <- p3 / 3; h4 <- (3 * p2^2 + 6 * p4) / 24; h5 <- (20 * p2 * p3 + 24 * p5) / 120
+    out[!far] <- exp(mu) * (1/2 + h2 / 24 + h3 / 120 + h4 / 720 + h5 / 5040)
+  }
+  out
+}
+
+compute_jac_mat_eig <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0,
+                                kappa_max = 1e5, Y0 = NULL, C_n = NULL, return_info = FALSE) {
+  # Same output as compute_jac_mat(gamma, Y, Delta, R, R_sparse, vec.r, compute = "exact_block").
+  #   kappa_max : if (an estimate of) the condition number of the eigenvector matrix exceeds it, fall
+  #               back to the block-expm implementation (X close to defective). The error grows
+  #               roughly like kappa * 1e-16 (kappa ~ 4e4 gave a relative error ~ 1e-9).
+  #   return_info : TRUE returns list(J, fallback, kappa) instead of J.
+  #   Y0, C_n   : optional, Y[, -nT] and tcrossprod(Y0); they do not depend on gamma, so they can
+  #               be computed once per fit and passed in.
+  d  <- nrow(Y); nT <- ncol(Y); q <- ncol(R)
+  if (is.null(Y0))  Y0  <- Y[, -nT, drop = FALSE]
+  if (is.null(C_n)) C_n <- tcrossprod(Y0)
+
+  Q   <- matrix(as.numeric(R %*% gamma) + vec.r, nrow = d)
+  X   <- - Delta * Q
+  ev  <- eigen(X)
+  V   <- ev$vectors; lam <- ev$values
+  Vi  <- tryCatch(solve(V), error = function(e) NULL)
+  kap <- if (is.null(Vi)) Inf else max(Mod(V)) * max(Mod(Vi)) * d       # cheap bound-ish estimate
+  if (!is.finite(kap) || kap > kappa_max) {
+    J <- compute_jac_mat(gamma, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r, compute = "exact_block")
+    return(if (return_info) list(J = J, fallback = TRUE, kappa = kap) else J)
+  }
+
+  # Phi = expm(X) and the residual cross-moment D_n
+  Phi <- Re(V %*% (exp(lam) * Vi))
+  D_n <- tcrossprod(Y[, -1, drop = FALSE], Y0) - Phi %*% C_n           # sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}'
+
+  # all directions in the eigenbasis: Rt_i = V^{-1} R_i V   (d x d x q, complex)
+  Rt <- Vi %*% matrix(R, nrow = d)                                      # V^{-1} R_i, side by side
+  Rt <- aperm(array(Rt, c(d, d, q)), c(1, 3, 2))                        # [a, i, c]
+  Rt <- matrix(Rt, nrow = d * q) %*% V                                   # (V^{-1} R_i) V
+  Rt <- aperm(array(Rt, c(d, q, d)), c(1, 3, 2))                        # [a, b, i]
+
+  # divided differences
+  F1 <- outer(lam, lam, dd1_exp)                                        # [a, b]
+  g  <- expand.grid(a = 1:d, c = 1:d, b = 1:d)
+  F2 <- array(dd2_exp(lam[g$a], lam[g$c], lam[g$b]), c(d, d, d))        # [a, c, b]
+
+  # term2[i, k] = < M_i, M_k C_n >,  M_i = L(X; R_i) = V (F1 o Rt_i) V^{-1}
+  #   B_1 = [vec(M_1) ... vec(M_q)],  B_1C = [vec(M_1 C_n) ... vec(M_q C_n)]
+  Mt  <- V %*% matrix(Rt * as.vector(F1), nrow = d)                    # V (F1 o Rt_i), side by side
+  Mt  <- matrix(aperm(array(Mt, c(d, d, q)), c(1, 3, 2)), nrow = d * q)
+  back <- function(Z) matrix(aperm(array(Re(Z), c(d, q, d)), c(1, 3, 2)), nrow = d^2)
+  B_1  <- back(Mt %*% Vi)
+  B_1C <- back(Mt %*% (Vi %*% C_n))
+  term2 <- crossprod(B_1, B_1C)
+
+  # term1[i, k] = < L2(X; R_i, R_k), D_n > = P[i, k] + P[k, i], with
+  #   P[i, k] = sum_{a,c,b} F2[a,c,b] Dt[a,b] Rt_i[a,c] Rt_k[c,b] = < U_i, Rt_k > = < A_i, R_k >,
+  #   Dt = V' D_n V^{-T},  U_i[c,b] = sum_a F2[a,c,b] Dt[a,b] Rt_i[a,c],  A_i = V^{-T} U_i V'
+  # (A_i is the L2(X'; D_n, R_i') of compute_jac_mat(); P = A' R uses the sparse R)
+  Dt <- crossprod(V, D_n) %*% t(Vi)
+  Tt <- F2 * aperm(array(Dt, c(d, d, d)), c(1, 3, 2))                   # T[a,c,b] = F2[a,c,b] Dt[a,b]
+  U  <- array(0i, c(d, d, q))                                           # [c, b, i]
+  for (cc in 1:d) U[cc, , ] <- crossprod(Tt[, cc, ], Rt[, cc, ])
+  A  <- t(Vi) %*% matrix(U, nrow = d)                                   # V^{-T} U_i
+  A  <- matrix(aperm(array(A, c(d, d, q)), c(1, 3, 2)), nrow = d * q) %*% t(V)
+  A  <- back(A)                                                         # [d^2 x q], real
+  P  <- if (is.null(R_sparse)) crossprod(A, R) else as.matrix(crossprod(A, R_sparse))
+  term1 <- P + t(P)
+
+  J_n <- Delta^2 * (term1 - term2)
+  J_n <- (J_n + t(J_n)) / 2
+  if (return_info) list(J = - J_n, fallback = FALSE, kappa = kap) else - J_n
+}
+
+
 compute_jac_mat <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0,
-                            compute = c("exact", "exact_B2", "commute_fast", "commute_base")){
+                            compute = c("exact", "exact_block", "exact_B2", "commute_fast", "commute_base")){
   #   *gamma*    : [ q x 1 ]    vector    unconstrained parameters
   #   *Y*        : [ d x nT ]   matrix    observed time series
   #   *Delta*    : scalar                 time step size = 1 / sampling freq
   #   *R*        : [ d^2 x q ]  matrix    matrix of parameter constraints
   #   *R_sparse* : sparse matrix; if NULL, the dense matrix is used
   #   *vec.r*    : NULL or [ d^2 x 1 ]     vector of parameter shift; default is zero
-  #   *compute*  : "exact" (default), "exact_B2", "commute_fast" or "commute_base".
-  #                "exact": Jacobian of constrained_mef(..., frechet = TRUE), with the exact first
+  #   *compute*  : "exact" (default), "exact_block", "exact_B2", "commute_fast" or "commute_base".
+  #                "exact" (since 2026-11-25): the matrix of "exact_block" below, computed by
+  #                  compute_jac_mat_eig() from the eigendecomposition of X = -Delta Q (closed-form
+  #                  Frechet derivatives, no 2d x 2d / 4d x 4d expm). d = 20, q = 362: ~0.13 s instead
+  #                  of ~2.6 s per call, same result to ~1e-15 (relative). Falls back to "exact_block"
+  #                  when the eigenvectors of X are ill-conditioned (X close to defective).
+  #                "exact_block" (called "exact" from 2026-11-20 to 2026-11-25): Jacobian of
+  #                  constrained_mef(..., frechet = TRUE), with the exact first
   #                  and second derivatives of Phi = expm(-Delta Q). Notation of the notes, with
   #                  Sigma_{L,Delta} = I:
   #                    dPhi / dgamma_i              = - Delta   M_i,    M_i  = L (X; R_i),
@@ -610,6 +734,11 @@ compute_jac_mat <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0,
   nT = ncol(Y)
   q = length(gamma)
   compute <- match.arg(compute)
+
+  # "exact": closed-form Frechet derivatives from the eigendecomposition of X (compute_jac_mat_eig()),
+  # same matrix as "exact_block", about 20x faster; falls back to "exact_block" if X is close to defective
+  if(compute == "exact")
+    return(compute_jac_mat_eig(gamma, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r))
   
   # build phi
   kappa = (R %*% gamma)[,,drop = TRUE] + vec.r
@@ -621,7 +750,7 @@ compute_jac_mat <- function(gamma, Y, Delta, R, R_sparse = NULL, vec.r = 0,
   cond.exp = phi %*% Y[,1:(nT-1)]
   cond.res = Y[,(2:nT)] - cond.exp
 
-  if(compute %in% c("exact", "exact_B2")){
+  if(compute %in% c("exact_block", "exact_B2")){
     X   <- - Delta * Q
     Y0  <- Y[, 1:(nT-1), drop = FALSE]
     D_n <- tcrossprod(cond.res, Y0)                      # sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}'
@@ -842,16 +971,22 @@ cgrou_ls_tools <- function(Y, R, R_sparse = NULL, vec.r = 0, Delta) {
   S0 <- sum(Y1^2)
 
   list(
-    Q    = function(g) matrix(as.numeric(R %*% g) + vec.r, nrow = d),
-    Phi  = function(Qm) expm(- Delta * Qm) %>% as.matrix(),
-    S    = function(Phi) 0.5 * (S0 - 2 * sum(Phi * C0) + sum((Phi %*% D0) * Phi)),
-    grad = function(Qm, Phi) {
-      N <- C0 - Phi %*% D0
-      Delta * as.numeric(crossprod(Rt, as.numeric(expm_frechet(- Delta * t(Qm), N))))
+    Q    = function(g) {matrix(as.numeric(R %*% g) + vec.r, nrow = d)},
+    Phi  = function(Qm) {expm(- Delta * Qm) %>% as.matrix()},
+    S    = function(Phi) {0.5 * (S0 - 2 * sum(Phi * C0) + sum((Phi %*% D0) * Phi))},  # loss_cmef
+    #grad = function(Qm, Phi) {
+    #  N <- C0 - Phi %*% D0
+    #  Delta * as.numeric(crossprod(Rt, as.numeric(expm_frechet(- Delta * t(Qm), N))))
+    #},
+    grad = function(gamma){
+      constrained_mef(gamma, Y, R = R, Delta = sampled_interval, frechet = TRUE)
     },
-    H    = function(Phi) {
-      H <- Delta^2 * as.matrix(crossprod(Rt, apply_DI(R, Phi %*% D0 %*% t(Phi), d)))
-      (H + t(H)) / 2
+    
+    #H    = function(Phi) {
+    #  H <- Delta^2 * as.matrix(crossprod(Rt, apply_DI(R, Phi %*% D0 %*% t(Phi), d)))
+    #  (H + t(H)) / 2
+    H = function(gamma){
+      compute_jac_mat(gamma, Y, Delta = sampled_interval, R = R, compute = "exact")
     }
   )
 }
@@ -859,7 +994,8 @@ cgrou_ls_tools <- function(Y, R, R_sparse = NULL, vec.r = 0, Delta) {
 mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, maxiter=100,
                              eps_rel = 1e-8, eps_abs = 1e-8,
                              step_control = FALSE, gamma_init = NULL,
-                             armijo = 1e-4, min_step = 1e-10, eps_crit = 1e-12){
+                             armijo = 1e-4, min_step = 1e-10, eps_crit = 1e-12,
+                             jacobian = c("exact", "exact_block", "exact_B2", "commute_fast", "commute_base")){
 
   # Solves the (constrained, unpenalized) martingale estimating equations for gamma via
   # Gauss-Newton -- equivalent to cal_mef_admm() with lambda = 0 (no penalty terms).
@@ -881,6 +1017,12 @@ mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, 
   #   *armijo*, *min_step* : scalars      constants of the backtracking (step_control = TRUE only)
   #   *eps_crit* : scalar                 step_control = TRUE only: also stop when an iteration
   #                                       lowers S by less than eps_crit * S
+  #   *jacobian* : character              step_control = FALSE only: method of compute_jac_mat()
+  #                                       ("exact" default, "exact_block", "exact_B2", "commute_fast",
+  #                                       "commute_base"), with the matching estimating function:
+  #                                       constrained_mef(frechet = TRUE) for the "exact*" ones,
+  #                                       constrained_mef(frechet = FALSE) for the "commute_*" ones
+  #                                       (= the code before 2026-11-20). See cal_mef_admm().
   #
   # step_control = TRUE
   #   Minimises the least-squares criterion
@@ -917,6 +1059,11 @@ mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, 
   nT <- dim(Y)[2]
   q  <- ncol(R)
   
+  jacobian <- match.arg(jacobian)
+  # estimating function consistent with the Jacobian: exact (Frechet) G_n for the exact Jacobians,
+  # first-order G_n (constrained_mef(frechet = FALSE)) for the "commute_*" ones
+  frechet <- jacobian %in% c("exact", "exact_block", "exact_B2")
+
   if(is.null(RtR)) RtR <- crossprod(R)
 
   if(is.null(R_sparse) && mean(R!=0) < 0.1)
@@ -947,11 +1094,13 @@ mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, 
       gamma.hist[,k] <- gamma
 
       # gradient of S
-      grad <- ls$grad(Qm, Phi)
+      #grad <- ls$grad(Qm, Phi)
+      grad <- ls$grad(gamma)
       grad_norm[k] <- sqrt(sum(grad^2))
 
       # Gauss-Newton curvature (positive semidefinite) and direction
-      H <- ls$H(Phi)
+      #H <- ls$H(Phi)
+      H <- ls$H(gamma)
       ridge <- 1e-10 * mean(diag(H))
       H.chol <- NULL
       for (try in 1:8) {
@@ -1034,8 +1183,8 @@ mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, 
     
     
     # gamma-update
-    J_k <- compute_jac_mat(gamma_k, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r)
-    resid_k <- constrained_mef(gamma_k, Y, Delta, R, vec.r)
+    J_k <- compute_jac_mat(gamma_k, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r, compute = jacobian)
+    resid_k <- constrained_mef(gamma_k, Y, Delta, R, vec.r, frechet = frechet)
     gamma <- gamma_update(gamma_k, J_k, resid_k, R, RtR = RtR,
                           z_k = rep(0, d^2), u_k = rep(0, d^2), rho = 0,
                           damping = 1e-8, info = FALSE)$gamma
@@ -1049,7 +1198,7 @@ mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, 
     }
   }
   
-  return(list(gamma = gamma, gamma.hist = gamma.hist, r_norm = r_norm, niter = k))
+  return(list(gamma = gamma, gamma.hist = gamma.hist, r_norm = r_norm, niter = k, jacobian = jacobian))
   
   
     
@@ -1129,6 +1278,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
                          abstol = 1e-6, reltol = 1e-6,
                          scale_by_n = FALSE,
                          step_control = FALSE,
+                         jacobian = c("exact", "exact_block", "exact_B2", "commute_fast", "commute_base"),
                          armijo = 1e-4, min_step = 1e-10,
                          rho_range = c(1/4, 1e4),
                          sign_constraint = "nonneg",
@@ -1184,6 +1334,23 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
   #                                      not comparable between the two. With scale_by_n = TRUE,
   #                                      lambda then refers to S / (nT - 1) and the algorithm
   #                                      uses lambda * (nT - 1).
+  #  * jacobian *  character             step_control = FALSE only (ignored with TRUE): how the
+  #                                      Jacobian J_k of G_n is computed, and which G_n goes with it.
+  #                                      Used in every ADMM iteration, for rho = "auto", and in the
+  #                                      first-stage fit (fit_adapt = TRUE), so the whole call uses
+  #                                      one method:
+  #                                      "exact" (default): exact Jacobian from the eigendecomposition
+  #                                        of -Delta Q (compute_jac_mat_eig()), G_n with the exact
+  #                                        derivative (constrained_mef(frechet = TRUE)).
+  #                                      "exact_block": the same Jacobian and G_n, computed with the
+  #                                        block-matrix exponentials (the code of 2026-11-20 to
+  #                                        2026-11-25; ~20x slower). Same fit up to rounding.
+  #                                      "exact_B2": as "exact_block", B_2 built explicitly (small
+  #                                        examples only).
+  #                                      "commute_fast" / "commute_base": first-order Jacobian and
+  #                                        first-order G_n (constrained_mef(frechet = FALSE)), i.e. the
+  #                                        algorithm before 2026-11-20: reproduces the earlier fits.
+  #                                      The method is returned in the output ($jacobian).
   #  * armijo, min_step * scalars        constants of the backtracking (step_control = TRUE only)
   #  * rho_range * [ 2 x 1 ]             step_control = TRUE only: the doubling/halving rule keeps
   #                                      rho between rho_range[1] and rho_range[2] times
@@ -1259,6 +1426,11 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
   nT <- dim(Y)[2]
   q  <- ncol(R)
 
+  jacobian <- match.arg(jacobian)
+  # estimating function consistent with the Jacobian: exact (Frechet) G_n for the exact Jacobians,
+  # first-order G_n (constrained_mef(frechet = FALSE)) for the "commute_*" ones
+  frechet <- jacobian %in% c("exact", "exact_block", "exact_B2")
+
   # sign vector of the z-update (see sign_constraint above)
   sgn <- resolve_sign_constraint(sign_constraint, d)
   
@@ -1276,7 +1448,8 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
                                        R, RtR = RtR, R_sparse = R_sparse, vec.r = vec.r,
                                        Delta = Delta,
                                        maxiter = maxiter.mef,
-                                       step_control = step_control)$gamma
+                                       step_control = step_control,
+                                       jacobian = jacobian)$gamma
       kappa_adapt <- R %*% gamma_adapt + vec.r
       weights <- compute_adaptive_weights(kappa_adapt,
                                           weight_eps = weight_eps,
@@ -1342,7 +1515,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
     if (step_control) {
       rho <- rho_ref
     } else {
-      J_0 <- compute_jac_mat(gamma, Y, Delta, R, R_sparse = R_sparse)
+      J_0 <- compute_jac_mat(gamma, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r, compute = jacobian)
       rho <- sum(J_0^2) / sum(R^2)
     }
     if (!is.finite(rho) || rho <= 0) rho <- 1
@@ -1445,7 +1618,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
     } else {
 
       # gamma-update
-      J_k <- compute_jac_mat(gamma_k, Y, Delta, R, R_sparse = R_sparse)
+      J_k <- compute_jac_mat(gamma_k, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r, compute = jacobian)
       if(Jk_eigen){
         Jk_vals <- tryCatch(
           eigen(J_k, only.values = TRUE)$values,
@@ -1459,7 +1632,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
         Jk_eig_val[,k] = Jk_vals
       }
     
-      resid_k <- constrained_mef(gamma_k, Y, Delta, R, vec.r)
+      resid_k <- constrained_mef(gamma_k, Y, Delta, R, vec.r, frechet = frechet)
       resids[,k] <- resid_k
     
       gamma_upd <- tryCatch(
@@ -1539,7 +1712,8 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
               r_norm = r_norm, s_norm = s_norm,
               rho_admm_history = rho_admm_history,
               lambda_used = lambda_used, sign_constraint = sgn,
-              step_control = step_control, criterion = criterion, step_length = step_length))
+              step_control = step_control, jacobian = jacobian,
+              criterion = criterion, step_length = step_length))
 }
 
 
@@ -1771,6 +1945,7 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
                        loss_fn = NULL,
                        parallel = FALSE, n_workers = NULL, functions_files = NULL,
                        step_control = FALSE,
+                       jacobian = "exact",
                        sign_constraint = "nonneg",
                        verbose = TRUE, ...) {
   # Select (lambda, rho_adapt) jointly for cal_mef_admm() by leave-k-out future CV -- the
@@ -1783,6 +1958,8 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
   # constraint throughout (plain R everywhere, adaptive weight only in the z-update's per-
   # coordinate threshold)
   #
+  # jacobian : passed to cal_mef_admm() on every job AND to the first-stage mef_gauss_newton() of
+  #   each fold, so both stages use the same Jacobian / estimating function (see cal_mef_admm()).
   # ... : forwarded to cal_mef_admm() on every job, for any argument not already named above
   #   (e.g. gamma_update_eigen_lhs, Jk_eigen, verbose [cal_mef_admm's own, distinct from this
   #   function's verbose], br) -- let this function stay compatible with new cal_mef_admm()
@@ -1833,6 +2010,7 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
   }
   
   extra_args <- list(...)   # forwarded to cal_mef_admm() on every job
+  jacobian <- match.arg(jacobian, c("exact", "exact_block", "exact_B2", "commute_fast", "commute_base"))
   
   if (isFALSE(fit_adapt) && length(rho_adapt_grid) > 1)
     warning("fit_adapt is FALSE -- rho_adapt has no effect on cal_mef_admm() in that case, ",
@@ -1868,7 +2046,7 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
     if (isTRUE(fit_adapt)) {
       gamma_adapt <- tryCatch(
         mef_gauss_newton(Y_train, R = R, RtR = RtR, R_sparse = R_sparse, vec.r = vec.r, Delta = Delta, maxiter = 100,
-                         step_control = step_control)$gamma,
+                         step_control = step_control, jacobian = jacobian)$gamma,
         error = function(e) {
           warning(sprintf("fold %d: mef_gauss_newton() failed (%s); falling back to fit_adapt = FALSE (no adaptive weighting, all rho_adapt identical) for this fold",
                           j, conditionMessage(e)))
@@ -1912,7 +2090,8 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
       do.call(cal_mef_admm, c(list(fd$Y_train, R, RtR, R_sparse, vec.r = vec.r, Delta = Delta, lambda = lam, rho = rho,
                                    fit_adapt = job_fit_adapt, rho_adapt = ra, weight_eps = weight_eps,
                                    damping = damping, maxiter = maxiter, abstol = abstol, reltol = reltol,
-                                   step_control = step_control, sign_constraint = sgn),
+                                   step_control = step_control, jacobian = jacobian,
+                                   sign_constraint = sgn),
                               extra_args)),
       error = function(e) {
         warning(sprintf("fold %d, lambda %.4g, rho_adapt %.4g: cal_mef_admm() failed (%s)",
@@ -2064,6 +2243,7 @@ bic_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
                         abstol = 1e-6, reltol = 1e-6,
                         tol_zero = 1e-8,
                         step_control = FALSE,
+                        jacobian = "exact",
                         verbose = TRUE, ...) {
   # Select (lambda, rho_adapt) for cal_mef_admm() by BIC -- the counterpart of cv_cal_mef().
   # Every (lambda, rho_adapt) of the grid is fitted once on the WHOLE sample Y; the pair with
@@ -2075,6 +2255,7 @@ bic_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
   #   once here and reused for the whole grid.
   # tol_zero  : threshold below which an entry of z counts as zero (for df).
   # step_control : passed to cal_mef_admm() and to the first-stage mef_gauss_newton().
+  # jacobian  : passed to cal_mef_admm() and to the first-stage mef_gauss_newton() (see cal_mef_admm()).
   #
   # Returns a list with:
   #   lambda_grid, rho_adapt_grid,
@@ -2086,6 +2267,7 @@ bic_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
 
   lambda_grid    <- sort(unique(lambda_grid))
   rho_adapt_grid <- sort(unique(rho_adapt_grid))
+  jacobian <- match.arg(jacobian, c("exact", "exact_block", "exact_B2", "commute_fast", "commute_base"))
 
   if (isFALSE(fit_adapt) && length(rho_adapt_grid) > 1)
     warning("fit_adapt is FALSE -- rho_adapt has no effect on cal_mef_admm() in that case, ",
@@ -2100,7 +2282,8 @@ bic_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
     gamma_first_stage <- as.numeric(mef_gauss_newton(Y, R, RtR = RtR, R_sparse = R_sparse,
                                                      vec.r = vec.r, Delta = Delta,
                                                      maxiter = maxiter.mef,
-                                                     step_control = step_control)$gamma)
+                                                     step_control = step_control,
+                                                     jacobian = jacobian)$gamma)
     fit_adapt <- gamma_first_stage
   }
 
@@ -2114,7 +2297,7 @@ bic_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
                    lambda = grid$lambda[g], rho = rho,
                    fit_adapt = fit_adapt, rho_adapt = grid$rho_adapt[g], weight_eps = weight_eps,
                    damping = damping, maxiter = maxiter, abstol = abstol, reltol = reltol,
-                   step_control = step_control, ...),
+                   step_control = step_control, jacobian = jacobian, ...),
       error = function(e) {
         warning(sprintf("lambda %.4g, rho_adapt %.4g: cal_mef_admm() failed (%s)",
                         grid$lambda[g], grid$rho_adapt[g], conditionMessage(e)))

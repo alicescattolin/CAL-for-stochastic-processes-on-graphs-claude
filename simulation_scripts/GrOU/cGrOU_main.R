@@ -66,7 +66,7 @@ apply_cli <- function(settings) {
 # set to FALSE to skip a step (e.g. to refit with another method on the same
 # simulated data, or to redo the plots only)
 
-run_sim  <- TRUE    # TRUE: the 50 paths of the s88 network (B = 50) are not simulated yet;
+run_sim  <- FALSE    # TRUE: the 50 paths of the s88 network (B = 50) are not simulated yet;
                     # it takes a few seconds. The seeds are fixed per replicate, so running it
                     # again gives the same paths, and replicates 1-10 are the paths of the
                     # 10-replicate data set. Set it to FALSE after the first run to skip it.
@@ -213,7 +213,7 @@ scale_by_n <- TRUE                # scale on which lambda_grid is given, used by
 #   FALSE  lambda is the penalty on the summed estimating function (as in the first runs):
 #          the same lambda is a weaker penalty in a longer sample.
 
-lambda_grid    <- 10^(seq(-6, -1.5, length.out = 10)) # Delta = 1, step_control = TRUE, scale_by_n = TRUE
+lambda_grid    <- 10^(seq(-6, -1, length.out = 6)) # Delta = 1, step_control = TRUE, scale_by_n = TRUE
 # 1e-6, 3.2e-6, 1e-5, 3.2e-5, 1e-4, 3.2e-4, 1e-3, 3.2e-3, 1e-2, 3.2e-2 (half a decade apart).
 # This grid was tuned on the s70 network (graph_tag = "s70"); it is kept for the s88 one,
 # where it has not been tuned: check in *_selected.csv that the selected lambda is not at an
@@ -248,16 +248,17 @@ rho_adapt_grid <- c(0.5, 1, 2)
 
 ## sample used in the fit ----------------------------------------------------
 
-Bstima <- 50                      # number of replicates to fit (<= B)
+Bstima <- 10                      # number of replicates to fit (<= B)
 
-n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the fit;
+n.obs.stima.grid <- 10000
+#n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the fit;
                                           # the fit (and plots) are repeated for each value
 
 
 ## algorithm -----------------------------------------------------------------
 
 maxiter.mef <- 100                # Gauss-Newton iterations (unpenalised / first stage)
-step_control <- TRUE              # how gamma is updated, in all four methods
+step_control <- FALSE              # how gamma is updated, in all four methods
 #   FALSE  original algorithm: full Newton-type step on the estimating function G_n; the
 #          penalised criterion is 0.5 ||G_n||^2 + lambda * penalty. Fine at Delta = 0.1,
 #          diverges at Delta = 1.
@@ -297,7 +298,7 @@ parallel         <- TRUE          # fit the replicates in parallel (future::mult
 n_workers        <- as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", unset = "10"))
                                   # in a Slurm job: the CPUs given to the job (--cpus-per-task);
                                   # otherwise 10. Never more workers than replicates are started.
-restart_fit      <- FALSE         # FALSE: if a run with the same settings was interrupted, continue
+restart_fit      <- TRUE         # FALSE: if a run with the same settings was interrupted, continue
                                   #        it (each replicate is saved as soon as it is done);
                                   # TRUE : always start from scratch
 save_full_fits   <- FALSE         # TRUE: keep gamma.hist, resids and J of every ADMM fit
