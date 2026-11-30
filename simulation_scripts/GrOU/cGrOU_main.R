@@ -162,7 +162,7 @@ if (!file.rename(setting_tmp, setting_to_save)) {
 
 # SIMULATION and SAMPLE ------------------------------------------------------
 
-B <- 50                           # number of replicates (data file: D.._rep<B>_ysampled.rds)
+B <- 100                           # number of replicates (data file: D.._rep<B>_ysampled.rds)
 sampling_freq_on_sim <- 1/10000   # sampling frequency on the simulation grid:
                                   # observed Delta = delta / sampling_freq_on_sim
 sim_method <- "sampled"           # "fine_grid": simulate the whole fine grid, then sample it
@@ -252,7 +252,7 @@ rho_adapt_grid <- c(0.5, 1, 2)
 
 ## sample used in the fit ----------------------------------------------------
 
-Bstima <- 2                      # number of replicates to fit (<= B)
+Bstima <- 100                      # number of replicates to fit (<= B)
 
 #n.obs.stima.grid <- 1000
 n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the fit;

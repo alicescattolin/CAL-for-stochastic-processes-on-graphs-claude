@@ -19,7 +19,7 @@
 
 #SBATCH --job-name=cGrOU_test
 #SBATCH --partition=shared-cpu          # ADAPT: same partition as hpc/run_cGrOU.sh
-#SBATCH --time=00:30:00
+#SBATCH --time=00:13:00
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=2               # 2 workers: also tests the parallel fit
 #SBATCH --mem-per-cpu=3000              # MB per CPU
@@ -39,7 +39,7 @@ rm -rf results_test                     # start from a clean folder every time
 Rscript simulation_scripts/GrOU/cGrOU_main.R \
   results_dir=results_test \
   run_sim=TRUE run_fit=TRUE run_plot=TRUE \
-  fit_method=cal_cv adapt_weights=mef \
+  fit_method=mef adapt_weights=mef \
   "lambda_grid=c(1e-4,1e-3)" rho_adapt_grid=1 \
   step_control=FALSE \
   Bstima=2 n.obs.stima.grid=1000 \
