@@ -10,7 +10,7 @@
 # Design (everything else as in cGrOU_main.R):
 #   - simulates the 50 paths of the s88 network (Delta = 1; a few seconds) -> needs no input data
 #   - fits 2 replicates in parallel on 2 CPUs: CAL with cross-validation over 2 lambda values,
-#     rho_adapt = 1, n.obs.stima = 1000, step control
+#     rho_adapt = 1, n.obs.stima = 1000, no step control (step_control = FALSE)
 #   - summary tables and plots
 # Everything is written to results_test/, never to results/. Delete it when done:
 #   rm -rf results_test
@@ -24,6 +24,7 @@
 #SBATCH --cpus-per-task=2               # 2 workers: also tests the parallel fit
 #SBATCH --mem-per-cpu=3000              # MB per CPU
 #SBATCH --output=logs/%x_%j.out         # the logs/ folder must exist before sbatch
+#SBATCH --mail-user=alice.scattolin@unige.ch
 
 cd "$SLURM_SUBMIT_DIR" || exit 1
 . hpc/env.sh
@@ -40,7 +41,7 @@ Rscript simulation_scripts/GrOU/cGrOU_main.R \
   run_sim=TRUE run_fit=TRUE run_plot=TRUE \
   fit_method=cal_cv adapt_weights=mef \
   "lambda_grid=c(1e-4,1e-3)" rho_adapt_grid=1 \
-  step_control=TRUE \
+  step_control=FALSE \
   Bstima=2 n.obs.stima.grid=1000 \
   parallel=TRUE restart_fit=TRUE
 status=$?
@@ -51,7 +52,7 @@ echo "R exit status: $status"
 echo "Files written:"
 ls -l "$out" "$out/plots" 2>/dev/null
 
-n_fit=$(ls "$out"/*_CALcv_*stepctrl.rds 2>/dev/null | wc -l)
+n_fit=$(ls "$out"/*_CALcv_*.rds 2>/dev/null | wc -l)
 n_csv=$(ls "$out"/*_summary.csv "$out"/*_selected.csv 2>/dev/null | wc -l)
 n_pdf=$(ls "$out"/plots/*.pdf 2>/dev/null | wc -l)
 n_ckp=$(ls -d "$out"/*_checkpoint* 2>/dev/null | wc -l)
@@ -65,7 +66,7 @@ echo "fit files: $n_fit (expected 1), tables: $n_csv (expected 2), plots: $n_pdf
      "leftover checkpoints: $n_ckp (expected 0), failed fits: $n_failed (expected 0)"
 [ "$n_failed" -gt 0 ] && \
   echo "Error message of the failed fits:" && \
-  Rscript -e 'f <- readRDS(Sys.glob("'"$out"'/*_CALcv_*stepctrl.rds")[1]); for (x in f$fits) if (!is.null(x$fit$error)) cat(" ", x$fit$error, "\n")'
+  Rscript -e 'f <- readRDS(Sys.glob("'"$out"'/*_CALcv_*.rds")[1]); for (x in f$fits) if (!is.null(x$fit$error)) cat(" ", x$fit$error, "\n")'
 
 echo "Finished $(date)"
 if [ "$status" -eq 0 ] && [ "$n_fit" -eq 1 ] && [ "$n_csv" -eq 2 ] && [ "$n_pdf" -ge 3 ] && [ "$n_ckp" -eq 0 ] \
