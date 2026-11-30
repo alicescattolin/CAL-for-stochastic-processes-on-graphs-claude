@@ -24,29 +24,48 @@ of that file.
 
 ## Running on a cluster (Slurm)
 
-The study runs non-interactively on one node, with one R worker per CPU.
+The study runs non-interactively on one node, with one R worker per CPU. Files in `hpc/`:
 
-1. **Get the code** on the cluster: `git clone <repository url>` and `cd` into it.
-2. **Copy the input data**, because `results/` is not in git. For 20 nodes and `Tsec = 1000`, copy into `results/GrOU/nodes20_s70/Tsec1000/`:
-   `setting_info.RData`, `D1000_sampling_info.rds`, `D1000_rep10_ysampled.rds`.
-   Alternatively set `run_sim=TRUE` to simulate there (about 5 GB of memory per replicate).
-3. **Install the R packages** once: load R (`module spider R` lists the versions), then `Rscript hpc/install_packages.R`.
-4. **Check the lines marked `ADAPT`** in `hpc/run_cGrOU.sh` (partition, time limit, R module).
-5. **Submit** from the root of the repository:
+| File | Use |
+|---|---|
+| `env.sh` | modules and thread settings, sourced by the job scripts (`ADAPT` the R module) |
+| `install_packages.R` | installs the R packages in your personal library, once |
+| `test_cGrOU.sh` | small test of simulation + fit + plots (2 replicates, 2 CPUs), writes to `results_test/` |
+| `run_cGrOU.sh` | the real job; settings as in `cGrOU_main.R`, overridable as `name=value` |
+
+1. **Get the code** on the cluster: `git clone <repository url>` and `cd` into it (or `git pull` to update).
+2. **Install the R packages** once: `source hpc/env.sh && Rscript hpc/install_packages.R`
+   (check first with `module spider R` that the R module in `hpc/env.sh` exists).
+3. **Run the test** and check that the last line of its log is `TEST PASSED`:
 
 ```sh
 mkdir -p logs
+sbatch hpc/test_cGrOU.sh
+tail -f logs/cGrOU_test_<jobid>.out
+rm -rf results_test            # when done
+```
+
+4. **Input data** for the real runs, because `results/` is not in git. For the s88 network,
+   `Tsec = 10000`, copy into `results/GrOU/nodes20_s88/Tsec10000/`:
+   `D10000_sampling_info.rds` and `D10000_rep50_ysampled.rds` (75 MB; `setting_info.RData` is rewritten by every run).
+   Or simulate them there once (seconds; same seeds, so the same paths):
+   `sbatch hpc/run_cGrOU.sh run_sim=TRUE run_fit=FALSE run_plot=FALSE`.
+   Do not use `run_sim=TRUE` in several jobs running at the same time: they would write the same file.
+5. **Check the lines marked `ADAPT`** in `hpc/run_cGrOU.sh` (partition, time limit) and **submit** from the root of the repository:
+
+```sh
 sbatch hpc/run_cGrOU.sh                                  # settings as in cGrOU_main.R
 sbatch hpc/run_cGrOU.sh n.obs.stima.grid=5000            # override a setting
 for n in 1000 5000 10000; do sbatch hpc/run_cGrOU.sh n.obs.stima.grid=$n; done   # one job per sample size
 ```
 
 6. **Follow the job**: `squeue -u $USER`, and `tail -f logs/cGrOU_<jobid>.out` prints one line per finished replicate.
+7. **Get the results back**: e.g. `rsync -av <user>@<cluster>:<path>/results/GrOU/ results/GrOU/` from your computer.
 
 Notes:
 
-- Settings of the sections WHAT TO RUN and FIT of `cGrOU_main.R` can be given as `name=value`. Model and simulation settings (`Tsec`, `d`, `B`, ...) cannot.
+- Settings of the sections WHAT TO RUN and FIT of `cGrOU_main.R` (and `results_dir`) can be given as `name=value`. Model and simulation settings (`Tsec`, `d`, `B`, ...) cannot.
 - The number of workers is the number of CPUs of the job (`--cpus-per-task`), at most one per replicate.
-- Each replicate is saved as soon as it finishes. If a job is killed at the time limit, submit it again with the same arguments: it continues with the missing replicates. Resuming with different settings stops with an error; use `restart_fit=TRUE` to start from scratch.
+- Each replicate is saved as soon as it finishes. If a job is killed at the time limit, submit it again with the same arguments plus `restart_fit=FALSE`: it continues with the missing replicates. Resuming with different settings stops with an error.
 
 Changes are logged in [CHANGELOG.md](CHANGELOG.md).

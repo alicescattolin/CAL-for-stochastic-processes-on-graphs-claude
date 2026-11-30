@@ -41,7 +41,7 @@ for (a in commandArgs(trailingOnly = TRUE)) {
   cli[[sub("=.*$", "", a)]] <- if (is.atomic(parsed)) parsed else val
 }
 
-cli_run_settings <- c("run_sim", "run_fit", "run_plot")
+cli_run_settings <- c("run_sim", "run_fit", "run_plot", "results_dir")
 cli_fit_settings <- c("fit_method", "adapt_weights", "scale_by_n", "lambda_grid", "rho_adapt_grid",
                       "Bstima", "n.obs.stima.grid",
                       "maxiter.mef", "step_control", "maxiter.cal", "rho_admm", "abstol.cal", "reltol.cal",
@@ -76,6 +76,10 @@ run_sim  <- FALSE    # TRUE: the 50 paths of the s88 network (B = 50) are not si
                     #                                    and Tsec = 1000, D1000 (Delta = 0.1)
 run_fit  <- TRUE
 run_plot <- TRUE
+
+results_dir <- "results"  # top folder of all outputs (relative to the repository root).
+                          # hpc/test_cGrOU.sh sets "results_test", so a test run never
+                          # touches the real results.
 
 apply_cli(cli_run_settings)
 
@@ -134,7 +138,7 @@ sigmaeps <- 1
 
 
 ## output path ---------------------------------------------------------------
-out_path <- here::here("results", "GrOU", graph_name, paste0("Tsec", Tsec))
+out_path <- here::here(results_dir, "GrOU", graph_name, paste0("Tsec", Tsec))
 dir.create(out_path, recursive = TRUE, showWarnings = FALSE)
 
 

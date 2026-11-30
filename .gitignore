@@ -1,5 +1,6 @@
 # ---- simulation outputs: kept on disk / OneDrive, not in git ----
 results/*
+results_test/
 !results/README.md
 
 # ---- profiling output ----
