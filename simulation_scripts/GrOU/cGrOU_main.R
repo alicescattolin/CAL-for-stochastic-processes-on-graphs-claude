@@ -44,7 +44,7 @@ for (a in commandArgs(trailingOnly = TRUE)) {
 cli_run_settings <- c("run_sim", "run_fit", "run_plot", "results_dir")
 cli_fit_settings <- c("fit_method", "adapt_weights", "scale_by_n", "lambda_grid", "rho_adapt_grid",
                       "Bstima", "n.obs.stima.grid",
-                      "maxiter.mef", "step_control", "maxiter.cal", "rho_admm", "abstol.cal", "reltol.cal",
+                      "maxiter.mef", "step_control", "curvature", "maxiter.cal", "rho_admm", "abstol.cal", "reltol.cal",
                       "cv_min_train", "cv_k", "cv_window",
                       "parallel", "n_workers", "restart_fit", "save_full_fits",
                       "plots_per_grid_point")
@@ -188,7 +188,7 @@ if (run_sim) {
 
 ## estimator -----------------------------------------------------------------
 
-fit_method <- "cal_cv"
+fit_method <- "mef"
 #   "mef"       (a) unpenalised estimator, mef_gauss_newton()
 #   "cal_grid"  (b) penalised estimator, cal_mef_admm() on the full sample for every
 #                   (lambda, rho_adapt) in lambda_grid x rho_adapt_grid.
@@ -210,14 +210,14 @@ adapt_weights <- "mef"            # used by (b), (c) and (d)
 
 scale_by_n <- TRUE                # scale on which lambda_grid is given, used by (b), (c) and (d)
 #   TRUE   lambda is the penalty on the AVERAGED criterion. The fit multiplies it by
-#          (n.obs.stima - 1)^2 (step_control = FALSE, estimating function G_n) or by
-#          (n.obs.stima - 1) (step_control = TRUE, least-squares criterion S), which gives
+#          (n.obs.stima - 1)^2 (criterion 0.5 ||G_n||^2; before 2026-11-30, step_control = TRUE
+#          used the least-squares criterion S and n.obs.stima - 1), which gives
 #          exactly the same estimator as before; only the labelling of lambda changes, so that
 #          one grid means the same thing for every n.obs.stima (and in every CV fold).
 #   FALSE  lambda is the penalty on the summed estimating function (as in the first runs):
 #          the same lambda is a weaker penalty in a longer sample.
 
-lambda_grid    <- 10^(seq(-6, -1, length.out = 6)) # Delta = 1, step_control = TRUE, scale_by_n = TRUE
+lambda_grid    <- 10^(seq(-6, -1, length.out = 6)) # Delta = 1, step_control = TRUE, scale_by_n = TRUE -- tuned for the OLD step control on S (lambda * (n - 1)): re-tune for 0.5 ||G_n||^2
 # 1e-6, 3.2e-6, 1e-5, 3.2e-5, 1e-4, 3.2e-4, 1e-3, 3.2e-3, 1e-2, 3.2e-2 (half a decade apart).
 # This grid was tuned on the s70 network (graph_tag = "s70"); it is kept for the s88 one,
 # where it has not been tuned: check in *_selected.csv that the selected lambda is not at an
@@ -252,34 +252,34 @@ rho_adapt_grid <- c(0.5, 1, 2)
 
 ## sample used in the fit ----------------------------------------------------
 
-Bstima <- 10                      # number of replicates to fit (<= B)
+Bstima <- 2                      # number of replicates to fit (<= B)
 
-n.obs.stima.grid <- 10000
-#n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the fit;
+#n.obs.stima.grid <- 1000
+n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the fit;
                                           # the fit (and plots) are repeated for each value
 
 
 ## algorithm -----------------------------------------------------------------
 
 maxiter.mef <- 100                # Gauss-Newton iterations (unpenalised / first stage)
-step_control <- FALSE              # how gamma is updated, in all four methods
-#   FALSE  original algorithm: full Newton-type step on the estimating function G_n; the
-#          penalised criterion is 0.5 ||G_n||^2 + lambda * penalty. Fine at Delta = 0.1,
-#          diverges at Delta = 1.
-#   TRUE   Gauss-Newton with step control on the least-squares criterion S (see
-#          mef_gauss_newton() and cal_mef_admm()); the penalised criterion is
-#          S + lambda * penalty. Needed at Delta = 1. Files end in "_stepctrl".
-#          - unpenalised fit: at Delta = 0.1 it differs from the original one by about 1% of
-#            its estimation error;
-#          - penalised fits: a DIFFERENT estimator, and lambda has another scale. With
-#            scale_by_n = TRUE use a grid around
-#              lambda_grid <- 10^(seq(-5.5, -3.5, length.out = 5))    # Delta = 0.1
-#              lambda_grid <- 10^(seq(-6, -2.5, length.out = 8))      # Delta = 1
-#            (ranges where the sparsity changes on replicate 1; not tuned further)
+step_control <- TRUE              # how the gamma-step is taken, in all four methods
+#   The criterion is always 0.5 ||G_n||^2 (+ lambda * penalty); every step comes from gamma_update().
+#   FALSE  full step at every iteration. Fine at Delta = 0.1, may diverge at larger Delta.
+#   TRUE   Armijo backtracking on 0.5 ||G_n||^2 (+ the ADMM term), quadratic refinement and
+#          Levenberg-Marquardt retries (cgrou_gamma_step()). Same estimator as FALSE.
+#          Files end in "_ctrlG".
+#          (Before 2026-11-30, TRUE minimised the least-squares criterion S instead, with lambda
+#           scaled by n - 1; those files end in "_stepctrl" and their lambda grids are not
+#           comparable with the current ones.)
+curvature <- "exact"               # matrix K of the gamma-update (K'K + rho R'R) p = -(K'G_n + ...)
+#   "exact"  Jacobian of G_n (compute_jac_mat()).
+#   "H"      its approximation without the residual term (first order in Delta): much cheaper,
+#            same unpenalised estimator, but with lambda > 0 a slightly different estimate.
+#            Files end in "_curvH".
 maxiter.cal <- 1000               # ADMM iterations
 rho_admm    <- "auto"             # initial ADMM penalty parameter: a number, or "auto" =
-                                  # trace(J'J) / trace(R'R) at the starting value (trace(H) /
-                                  # trace(R'R) with step_control = TRUE). It only affects the
+                                  # trace(K'K) / trace(R'R) at the starting value (K = J or H,
+                                  # see curvature). It only affects the
                                   # speed of the ADMM, not the estimate.
 abstol.cal  <- 1e-6               # ADMM tolerances, used in CV fits and final fits
 reltol.cal  <- 1e-6
@@ -352,7 +352,3 @@ cat(sprintf("\n Finished: %s\n", format(t1, "%Y-%m-%d %H:%M:%S")))
 #   source(file.path(scripts_path, "cGrOU_sim.R"))
 #   for (ns in n.obs.stima.grid) { ... }
 # }
-
-
-## VAR -----------------------------------------------------------------------
-

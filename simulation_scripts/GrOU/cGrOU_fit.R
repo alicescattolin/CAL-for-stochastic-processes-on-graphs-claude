@@ -77,7 +77,8 @@ adapt_weights <- match.arg(adapt_weights, c("mef", "gamma0", "none"))
 
 ## algorithm
 if (!exists("maxiter.mef")) maxiter.mef <- 100
-if (!exists("step_control")) step_control <- FALSE   # Gauss-Newton with step control on the least-squares criterion
+if (!exists("step_control")) step_control <- FALSE   # step control (Armijo + Levenberg-Marquardt) on 0.5 ||G_n||^2
+if (!exists("curvature"))    curvature    <- "exact" # "exact" Jacobian of G_n or its approximation "H" (see cal_mef_admm())
 if (!exists("maxiter.cal")) maxiter.cal <- 1000
 if (!exists("rho_admm"))    rho_admm    <- 1      # number, or "auto"
 if (!exists("scale_by_n"))  scale_by_n  <- FALSE  # TRUE: lambda on the scale of the averaged estimating function
@@ -135,14 +136,15 @@ if (fit_method == "cal_cv") {
 fit_tag <- grou_fit_tag(fit_method, adapt_weights, lambda_grid.fit, rho_adapt_grid.fit,
                         sampling_freq = sampling_freq_on_sim, B = Bstima, n.obs = n.obs.stima,
                         scale_by_n = (fit_method != "mef") && scale_by_n,
-                        step_control = step_control)
+                        step_control = step_control, curvature = curvature)
 
 if (fit_method != "mef")
   cat(sprintf("\n criterion: %s; lambda is on its %s scale%s; initial rho_admm: %s \n",
-              if (step_control) "least squares (step control)" else "squared norm of the estimating function",
+              paste0("squared norm of the estimating function (curvature ", curvature,
+                     if (step_control) ", step control" else "", ")"),
               if (scale_by_n) "AVERAGED" else "summed",
               if (scale_by_n) sprintf(" (multiplied by %.4g inside the fit)",
-                                      if (step_control) n.obs.stima - 1 else (n.obs.stima - 1)^2) else "",
+                                      (n.obs.stima - 1)^2) else "",
               as.character(rho_admm)))
 
 ## helpers
@@ -182,7 +184,8 @@ failed_fit <- function(e)
 if (fit_method == "mef") {
 
   cat(sprintf("\n Begin to fit the unpenalised cMEF estimator%s \n",
-              if (step_control) " - Gauss-Newton with step control on the least-squares criterion" else ""))
+              paste0(" - Gauss-Newton on 0.5 ||G_n||^2, curvature ", curvature,
+                     if (step_control) ", with step control" else "")))
 
   fit_fun <- function(i) {
     Y_i <- y_sampled[[i]][, 1:n.obs.stima, drop = FALSE]
@@ -190,7 +193,7 @@ if (fit_method == "mef") {
     tryCatch(
       mef_gauss_newton(Y_i, R, RtR = RtR, R_sparse = R_sparse,
                        Delta = sampled_interval, maxiter = maxiter.mef,
-                       step_control = step_control),
+                       step_control = step_control, curvature = curvature),
       error = failed_fit)
   }
 
@@ -223,7 +226,7 @@ if (fit_method == "cal_grid") {
       gamma_first_stage <- tryCatch(
         as.numeric(mef_gauss_newton(Y_i, R, RtR = RtR, R_sparse = R_sparse,
                                     Delta = sampled_interval, maxiter = maxiter.mef,
-                                    step_control = step_control)$gamma),
+                                    step_control = step_control, curvature = curvature)$gamma),
         error = function(e) e)
       if (inherits(gamma_first_stage, "error"))
         return(list(fits = rep(list(failed_fit(gamma_first_stage)), G), gamma_first_stage = NULL))
@@ -238,7 +241,7 @@ if (fit_method == "cal_grid") {
                               rho = rho_admm,
                               damping = 0, maxiter = maxiter.cal,
                               abstol = abstol.cal, reltol = reltol.cal, scale_by_n = scale_by_n,
-                              step_control = step_control)),
+                              step_control = step_control, curvature = curvature)),
         error = failed_fit)
     })
 
@@ -278,7 +281,7 @@ if (fit_method == "cal_cv") {
                              min_train = min_train, k = k_step, window = cv_window,
                              damping = 0, maxiter = maxiter.cal,
                              abstol = abstol.cal, reltol = reltol.cal, scale_by_n = scale_by_n,
-                              step_control = step_control,
+                              step_control = step_control, curvature = curvature,
                              verbose = FALSE)
       } else {
         cv_res <- list(best_lambda = grid$lambda[1], best_rho_adapt = grid$rho_adapt[1],
@@ -292,7 +295,7 @@ if (fit_method == "cal_cv") {
                                 rho = rho_admm,
                                 damping = 0, maxiter = maxiter.cal, maxiter.mef = maxiter.mef,
                                 abstol = abstol.cal, reltol = reltol.cal, scale_by_n = scale_by_n,
-                              step_control = step_control)
+                              step_control = step_control, curvature = curvature)
 
       list(cv = cv_res, fit = slim_fit(final_fit))
     },
@@ -337,7 +340,7 @@ if (fit_method == "cal_bic") {
                                rho = rho_admm,
                                damping = 0, maxiter = maxiter.cal, maxiter.mef = maxiter.mef,
                                abstol = abstol.cal, reltol = reltol.cal, scale_by_n = scale_by_n,
-                              step_control = step_control,
+                              step_control = step_control, curvature = curvature,
                                verbose = FALSE)
         final_fit <- bic_res$best_fit
         bic_res$best_fit <- NULL          # stored once, as `fit`
@@ -348,7 +351,7 @@ if (fit_method == "cal_bic") {
                                   rho = rho_admm,
                                   damping = 0, maxiter = maxiter.cal, maxiter.mef = maxiter.mef,
                                   abstol = abstol.cal, reltol = reltol.cal, scale_by_n = scale_by_n,
-                              step_control = step_control)
+                              step_control = step_control, curvature = curvature)
         bic_res <- list(best_lambda = grid$lambda[1], best_rho_adapt = grid$rho_adapt[1],
                         selection_skipped = TRUE)
       }
@@ -400,7 +403,7 @@ fit_signature <- list(
   rho_adapt_grid = if (fit_method != "mef") rho_adapt_grid.fit,
   maxiter.mef = maxiter.mef, maxiter.cal = maxiter.cal, rho_admm = rho_admm,
   scale_by_n = if (fit_method != "mef") scale_by_n,
-  step_control = step_control,
+  step_control = step_control, curvature = curvature,
   abstol.cal = abstol.cal, reltol.cal = reltol.cal,
   cv = if (fit_method == "cal_cv") list(min_train, k_step, cv_window),
   save_full_fits = save_full_fits
@@ -442,7 +445,7 @@ meta <- list(
   sampled_interval     = sampled_interval,
   sampling_freq_on_sim = sampling_freq_on_sim,
   maxiter.mef    = maxiter.mef,
-  step_control   = step_control,
+  step_control   = step_control, curvature = curvature,
   parallel       = parallel,                      # replicates fitted in parallel
   n_workers      = if (parallel) as.integer(future::nbrOfWorkers()) else 1L,
   resumed        = resumed,                       # TRUE: continued from a checkpoint

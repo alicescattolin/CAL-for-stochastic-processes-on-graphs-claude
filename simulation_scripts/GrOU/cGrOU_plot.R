@@ -48,6 +48,7 @@ if (!exists("n.obs.stima"))    n.obs.stima    <- n.obs
 
 if (!exists("scale_by_n"))     scale_by_n     <- FALSE
 if (!exists("step_control"))   step_control   <- FALSE
+if (!exists("curvature"))      curvature      <- "exact"
 
 if (!exists("plots_per_grid_point")) plots_per_grid_point <- TRUE
 
@@ -56,7 +57,7 @@ fit_tag <- grou_fit_tag(fit_method, adapt_weights,
                         if (adapt_weights == "none") 1 else sort(unique(rho_adapt_grid)),
                         sampling_freq = sampling_freq_on_sim, B = Bstima, n.obs = n.obs.stima,
                         scale_by_n = (fit_method != "mef") && scale_by_n,
-                        step_control = step_control)
+                        step_control = step_control, curvature = curvature)
 
 ## load fit
 fit_res <- readRDS(file.path(out_path, paste0(fit_tag, ".rds")))
@@ -110,6 +111,7 @@ method_label <- switch(fit_method,
 if (fit_method == "cal_cv")  method_label <- paste(method_label, "- CV")
 if (fit_method == "cal_bic") method_label <- paste(method_label, "- BIC")
 if (step_control)            method_label <- paste(method_label, "(step control)")
+if (curvature == "H")        method_label <- paste(method_label, "(curvature H)")
 
 
 # one fit configuration at a time ---------------------------------------------

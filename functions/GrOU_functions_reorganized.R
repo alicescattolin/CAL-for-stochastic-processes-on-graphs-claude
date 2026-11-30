@@ -31,7 +31,7 @@ format_dec_for_filename <- function(x, digits = 4) {
 grou_fit_tag <- function(method, adapt_weights = "mef",
                          lambda_grid = NULL, rho_adapt_grid = NULL,
                          sampling_freq, B, n.obs, scale_by_n = FALSE,
-                         step_control = FALSE) {
+                         step_control = FALSE, curvature = "exact") {
   # File-name tag of one fit configuration of the MC study. Shared by cGrOU_fit.R (which saves
   # <tag>.rds) and cGrOU_plot.R (which loads it), so the two can never disagree on the name.
   #
@@ -42,7 +42,10 @@ grou_fit_tag <- function(method, adapt_weights = "mef",
   #   *B*              : number of replicates fitted
   #   *n.obs*          : number of observations used in each fit
   #   *step_control*   : TRUE if the fit used step_control = TRUE (mef_gauss_newton() or
-  #                      cal_mef_admm()); adds "_stepctrl"
+  #                      cal_mef_admm()); adds "_ctrlG" (step control on 0.5 ||G_n||^2).
+  #                      Files ending in "_stepctrl" come from the code before 2026-11-30, where
+  #                      step_control = TRUE minimised the least-squares criterion S instead.
+  #   *curvature*      : "exact" (no suffix) or "H" (adds "_curvH"), see cal_mef_admm()
   #   *scale_by_n*     : TRUE if lambda is on the scale of the averaged estimating function
   #                      (see cal_mef_admm()); adds "_nscaled", so that such fits are never
   #                      mixed up with fits where lambda is on the original scale
@@ -56,7 +59,8 @@ grou_fit_tag <- function(method, adapt_weights = "mef",
   }
 
   base <- paste0("D", round(1 / sampling_freq), "_rep", B, "_nobs", n.obs)
-  if (method == "mef") return(paste0(base, "_MEF", if (isTRUE(step_control)) "_stepctrl"))
+  sfx  <- paste0(if (isTRUE(step_control)) "_ctrlG", if (identical(curvature, "H")) "_curvH")
+  if (method == "mef") return(paste0(base, "_MEF", sfx))
 
   m <- switch(method, cal_grid = "CALgrid", cal_cv = "CALcv", cal_bic = "CALbic",
               stop("unknown method: ", method))
@@ -66,8 +70,7 @@ grou_fit_tag <- function(method, adapt_weights = "mef",
   tag <- paste0(base, "_", m, "_", w, "_lam", rng(lambda_grid))
   if (adapt_weights != "none") tag <- paste0(tag, "_rho", rng(rho_adapt_grid))
   if (isTRUE(scale_by_n)) tag <- paste0(tag, "_nscaled")
-  if (isTRUE(step_control)) tag <- paste0(tag, "_stepctrl")
-  tag
+  paste0(tag, sfx)
 }
 
 
@@ -439,7 +442,7 @@ constrained_mef <- function(gamma, datas, Delta, R, vec.r=0, fast = TRUE, freche
   #                                          G_n is then exactly the gradient of the least-squares
   #                                          criterion
   #                                            S(gamma) = 0.5 * sum_t || Y_t - Phi(gamma) Y_{t-1} ||^2,
-  #                                          the same as cgrou_ls_tools()$grad.
+  #                                          the same as cgrou_mef_tools()$G.
   #                                          FALSE: first-order approximation dPhi/dgamma_j ~
   #                                          -Delta R_j Phi (R_j = matrix(R[, j])), i.e.
   #                                            G_n = Delta * R' vec( N Phi' ).
@@ -862,103 +865,39 @@ d_loss_mef_constrained <- function(gamma, Y, Delta, R, vec.r=0,
   
 }
 
-gamma_update <- function(gamma_k, J_k, resid_k, R, RtR = NULL,
-                         z_k, u_k, rho,
-                         damping = 1e-8, max_damping_tries = 3, damping_growth = 10,
-                         eigen_lhs = FALSE,
-                         info=TRUE) {
-  
-  # One Gauss-Newton / ADMM gamma-update step: solve
-  #   (J'J + rho * R'R) gamma = J' b_k + rho * R'(z_k - u_k),  b_k = J_k %*% gamma_k - resid_k
+cgrou_mef_tools <- function(Y, R, R_sparse = NULL, vec.r = 0, Delta,
+                            jacobian = c("exact", "exact_block", "exact_B2", "commute_fast", "commute_base")) {
+  # Building blocks of the MEF criterion
+  #     F(gamma) = 0.5 * || G_n(gamma) ||^2 ,
+  # shared by mef_gauss_newton() and cal_mef_admm(). The data enter only through cross-moments,
+  # which are computed once here.
   #
-  #   *gamma_k*    : [ q x 1 ]   vector    current gamma iterate
-  #   *J_k*        : [ q x q ]   matrix    Jacobian at gamma_k (see compute_jac_mat())
-  #   *resid_k*    : [ q x 1 ]   vector    constrained_mef(gamma_k, ...) residual at gamma_k
-  #   *R*          : [ d^2 x q ] matrix    constraints matrix
-  #   *RtR*        : [ q x q ]   matrix    R'R
-  #   *z_k*, *u_k* : [ d^2 x 1 ] vectors  current ADMM auxiliary/dual variables
-  #   *rho*        : scalar                ADMM penalty parameter (0 recovers plain Gauss-Newton,
-  #                                        as used by mef_gauss_newton())
-  #   *damping*    : scalar                Levenberg-Marquardt style ridge added to the linear
-  #                                        system for numerical stability
-  #   *info*       : logical               if TRUE, print the lhs matrix's minimum eigenvalue
-  #
-  # OUTPUT
-  #   [ q x 1 ] vector: updated gamma.
-  
-
-  q   <- ncol(R)
-  d   <- damping
-  
-  Jt.J = crossprod(J_k)
-  
-  if(is.null(RtR))
-    RtR <- crossprod(R)
-
-  
-  b_k = -resid_k + J_k %*% gamma_k
-  rhs <- crossprod(J_k, b_k) + rho * crossprod(R, (z_k - u_k))            
-  
-  # solve linear system using Cholesky decomposition
-  # lhs.chol = chol(lhs) -- since it breaks if lhs is not PD, use tryCatch to manage errors
-  
-  for (try in seq_len(max_damping_tries)) {
-    lhs <- Jt.J + rho * RtR + d * diag(q) # small damping for numerical safety (Levenberg-Marquardt style); harmless
-    # if lhs is already well conditioned
-    lhs.chol <- tryCatch(chol(lhs), error = function(e) NULL)
-    
-    if (!is.null(lhs.chol)) {
-      if (try > 1 && info)
-        cat(sprintf("\n gamma_update: lhs not PD at damping = %.2e; recovered after increasing damping to %.2e (try %d/%d)",
-                    damping, d, try, max_damping_tries))
-      break
-    }
-    d <- d * damping_growth
-  }
-  
-  if(eigen_lhs){
-    lhs_eig_val = eigen(lhs, only.values = TRUE)$values
-    
-    if(info)
-      cat("\n the minimum eigenvalue of the lhs is: ", min(lhs_eig_val))
-    
-  } else
-    lhs_eig_val = NULL
-  
-  
-  
-  
-  if (is.null(lhs.chol)) {
-    if (info)
-      cat(sprintf("\n gamma_update: lhs still not PD after %d damping increases (up to %.2e) -- falling back to pseudo-inverse solve",
-                  max_damping_tries, d))
-    gamma <- MASS::ginv(lhs) %*% rhs
-    return(list(gamma = as.numeric(gamma), lhs_eig_val = NULL))
-  }
-  
-  l = forwardsolve(t(lhs.chol), rhs)
-  gamma <- backsolve(lhs.chol, l)   
-  
-  return(list(gamma = gamma, lhs_eig_val = lhs_eig_val))
-
-}
-
-
-
-cgrou_ls_tools <- function(Y, R, R_sparse = NULL, vec.r = 0, Delta) {
-  # Building blocks of the least-squares criterion
-  #     S(gamma) = 0.5 * sum_t || Y_t - Phi(gamma) Y_{t-1} ||^2 ,   Phi(gamma) = expm(-Delta Q(gamma)),
-  # shared by mef_gauss_newton(step_control = TRUE) and cal_mef_admm(step_control = TRUE).
-  # The data enter only through cross-moments, which are computed once here.
+  # *jacobian* chooses the pair (G_n, J):
+  #   "exact" (default), "exact_block", "exact_B2": G_n with the exact derivative of the matrix
+  #     exponential (= constrained_mef(frechet = TRUE) = gradient of the least-squares criterion S)
+  #     and its exact Jacobian (compute_jac_mat(compute = jacobian));
+  #   "commute_fast", "commute_base": first-order G_n (constrained_mef(frechet = FALSE)) and the
+  #     first-order Jacobian (code before 2026-11-20).
   #
   # OUTPUT: list of functions
   #   Q(gamma)       [ d x d ]  Q = matrix(R gamma + vec.r)
   #   Phi(Q)         [ d x d ]  expm(-Delta Q)
-  #   S(Phi)         scalar     the criterion
-  #   grad(Q, Phi)   [ q ]      exact gradient of S:  Delta R' vec( L(-Delta Q'; N) ),
-  #                             N = sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}',  L = expm_frechet()
-  #   H(Phi)         [ q x q ]  Gauss-Newton curvature  Delta^2 R' (D' x I) R,
-  #                             D = sum_t (Phi Y_{t-1})(Phi Y_{t-1})'  -- symmetric, positive semidefinite
+  #   G(Q, Phi)      [ q ]      estimating function G_n = Delta R' vec( L(-Delta Q'; N) )  (exact)
+  #                             or Delta R' vec( N Phi' ) (commute_*),  N = sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}'
+  #   J(gamma)       [ q x q ]  Jacobian of G_n (compute_jac_mat(compute = jacobian)); with the exact
+  #                             G_n this is the Hessian of S, residual (D_n) term included
+  #   H(Phi)         [ q x q ]  Delta^2 R' (D' x I) R,  D = sum_t (Phi Y_{t-1})(Phi Y_{t-1})': the
+  #                             part of J without the residual term, with dPhi/dgamma_i ~ -Delta R_i Phi
+  #                             (first order in Delta). Symmetric, positive semidefinite, cheap (no
+  #                             second derivatives of expm).
+  #   crit(G)        scalar     0.5 * sum(G^2), the criterion
+  #   S(Phi)         scalar     least-squares criterion 0.5 * sum_t ||Y_t - Phi Y_{t-1}||^2 (monitoring only)
+  #   state(gamma)   list(gamma, Q, Phi, G, crit, S) at gamma
+  #   curv(state, curvature)  J(state$gamma) if curvature == "exact", H(state$Phi) if "H"
+
+  jacobian <- match.arg(jacobian)
+  frechet  <- jacobian %in% c("exact", "exact_block", "exact_B2")
+  if (is.null(vec.r)) vec.r <- 0
 
   d  <- nrow(Y)
   nT <- ncol(Y)
@@ -970,239 +909,350 @@ cgrou_ls_tools <- function(Y, R, R_sparse = NULL, vec.r = 0, Delta) {
   D0 <- tcrossprod(Y0)                                    # sum_t Y_{t-1} Y_{t-1}'
   S0 <- sum(Y1^2)
 
+  Q_of   <- function(g) matrix(as.numeric(R %*% g) + vec.r, nrow = d)
+  Phi_of <- function(Qm) expm(- Delta * Qm) %>% as.matrix()
+  G_of   <- function(Qm, Phi) {
+    N <- C0 - Phi %*% D0
+    M <- if (frechet) expm_frechet(- Delta * t(Qm), N) else N %*% t(Phi)
+    Delta * as.numeric(crossprod(Rt, as.numeric(M)))
+  }
+  J_of   <- function(g) {
+    if (jacobian == "exact")
+      compute_jac_mat_eig(g, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r, Y0 = Y0, C_n = D0)
+    else
+      compute_jac_mat(g, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r, compute = jacobian)
+  }
+  H_of   <- function(Phi) {
+    H <- Delta^2 * as.matrix(crossprod(Rt, apply_DI(R, Phi %*% D0 %*% t(Phi), d)))
+    (H + t(H)) / 2
+  }
+  crit_of <- function(G) 0.5 * sum(G^2)
+  S_of    <- function(Phi) 0.5 * (S0 - 2 * sum(Phi * C0) + sum((Phi %*% D0) * Phi))
+
   list(
-    Q    = function(g) {matrix(as.numeric(R %*% g) + vec.r, nrow = d)},
-    Phi  = function(Qm) {expm(- Delta * Qm) %>% as.matrix()},
-    S    = function(Phi) {0.5 * (S0 - 2 * sum(Phi * C0) + sum((Phi %*% D0) * Phi))},  # loss_cmef
-    #grad = function(Qm, Phi) {
-    #  N <- C0 - Phi %*% D0
-    #  Delta * as.numeric(crossprod(Rt, as.numeric(expm_frechet(- Delta * t(Qm), N))))
-    #},
-    grad = function(gamma){
-      constrained_mef(gamma, Y, R = R, Delta = sampled_interval, frechet = TRUE)
+    Q = Q_of, Phi = Phi_of, G = G_of, J = J_of, H = H_of, crit = crit_of, S = S_of,
+    state = function(g) {
+      g   <- as.numeric(g)
+      Qm  <- Q_of(g)
+      Phi <- Phi_of(Qm)
+      G   <- G_of(Qm, Phi)
+      list(gamma = g, Q = Qm, Phi = Phi, G = G, crit = crit_of(G), S = S_of(Phi))
     },
-    
-    #H    = function(Phi) {
-    #  H <- Delta^2 * as.matrix(crossprod(Rt, apply_DI(R, Phi %*% D0 %*% t(Phi), d)))
-    #  (H + t(H)) / 2
-    H = function(gamma){
-      compute_jac_mat(gamma, Y, Delta = sampled_interval, R = R, compute = "exact")
-    }
+    curv = function(st, curvature) {
+      if (curvature == "exact") J_of(st$gamma) else H_of(st$Phi)
+    },
+    jacobian = jacobian, frechet = frechet
   )
 }
 
+
+
+gamma_update <- function(st, K, tools, R, RtR = NULL,
+                         z_k, u_k, rho,
+                         damping = 0, step_control = FALSE,
+                         armijo = 1e-4, min_step = 1e-10,
+                         lm_tries = 5, lm_growth = 10,
+                         max_damping_tries = 3, damping_growth = 10,
+                         eigen_lhs = FALSE, info = FALSE) {
+
+  # The gamma-update of mef_gauss_newton() (rho = 0, z_k = u_k = 0) and cal_mef_admm():
+  # one Gauss-Newton step, with or without step control, on
+  #     A(gamma) = 0.5 * ||G_n(gamma)||^2 + rho/2 * ||R gamma - c_k||^2 ,   c_k = z_k - u_k .
+  #
+  # DIRECTION. G_n is linearised at gamma_k, G_n(gamma) ~ G_k + K (gamma - gamma_k), and the
+  # linearised A is minimised:
+  #     (K'K + rho R'R + mu I) p = - g ,     g = K'G_k + rho R'(R gamma_k - c_k) ,
+  # solved by Cholesky. mu is a Levenberg-Marquardt damping: it shortens p and turns it towards -g.
+  # If the matrix is not positive definite, mu is multiplied by damping_growth (or, if mu = 0, set
+  # to 1e-10 * its mean diagonal) up to max_damping_tries times; then the pseudo-inverse is used.
+  # With K = J (exact Jacobian), g is the exact gradient of A; with K = H it is its approximation
+  # H'G_k + ... (see cal_mef_admm(), curvature).
+  # (Before 2026-11-30 the damping shrank gamma towards 0 instead of towards gamma_k; with the
+  #  default mu = 1e-8 of mef_gauss_newton() the difference is negligible.)
+  #
+  # STEP. step_control = FALSE: the full step gamma_k + p.
+  #   step_control = TRUE:
+  #   1. slope = g'p (< 0 whenever the matrix is positive definite);
+  #   2. backtracking: t = 1, halved until A(gamma_k + t p) <= A(gamma_k) + armijo * t * slope,
+  #      or t < min_step. Every trial only needs G_n at the trial point (no Jacobian);
+  #   3. one refinement of t: the minimiser of the parabola through A(gamma_k), the slope and
+  #      A(gamma_k + t p), kept if it gives a smaller A;
+  #   4. if step 2 fails: Levenberg-Marquardt retry with mu = max(damping, 1e-4 * s), then
+  #      mu * lm_growth, up to lm_tries times (s = mean diagonal of K'K + rho R'R). If all
+  #      retries fail, gamma is not moved (ok = FALSE).
+  #
+  # INPUTS
+  #   *st*         : list        tools$state(gamma_k): gamma, Q, Phi, G, crit, S at the current iterate
+  #   *K*          : [ q x q ]   curvature at gamma_k: tools$J(gamma_k) or tools$H(Phi_k)
+  #                              (tools$curv(st, curvature))
+  #   *tools*      : list        cgrou_mef_tools() output (needed to evaluate G_n at new points)
+  #   *R*          : [ d^2 x q ] constraints matrix;  *RtR* : [ q x q ] R'R
+  #   *z_k*, *u_k* : [ d^2 x 1 ] current ADMM auxiliary/dual variables (zero in mef_gauss_newton())
+  #   *rho*        : scalar      ADMM penalty parameter (0 in mef_gauss_newton())
+  #   *damping*    : scalar      Levenberg-Marquardt damping mu (>= 0) of the first solve
+  #   *step_control*, *armijo*, *min_step*, *lm_tries*, *lm_growth* : see STEP above
+  #   *max_damping_tries*, *damping_growth* : see DIRECTION above
+  #   *eigen_lhs*  : logical     TRUE: also return the eigenvalues of the matrix
+  #   *info*       : logical     print messages on damping / eigenvalues / LM retries
+  #
+  # OUTPUT
+  #   list(state = tools$state() at the new gamma (= st if ok is FALSE),
+  #        gamma = state$gamma,
+  #        t     = accepted step length (1 with step_control = FALSE, 0 if no step),
+  #        mu    = damping of the accepted step,
+  #        ok    = FALSE if no step decreased A (step_control = TRUE only),
+  #        lhs_eig_val = eigenvalues of the matrix (eigen_lhs = TRUE) or NULL)
+
+  q       <- ncol(R)
+  gamma_k <- st$gamma
+  if (is.null(RtR)) RtR <- crossprod(R)
+
+  c_k  <- as.numeric(z_k) - as.numeric(u_k)
+  Rg   <- as.numeric(R %*% gamma_k)
+  base <- crossprod(K) + rho * RtR
+  g    <- as.numeric(crossprod(K, st$G)) + rho * as.numeric(crossprod(R, Rg - c_k))
+
+  # solve (base + mu I) p = -g, increasing mu if the matrix is not positive definite
+  solve_dir <- function(mu, info) {
+    mu0 <- mu
+    for (try in seq_len(max_damping_tries)) {
+      lhs <- base + mu * diag(q)
+      lhs.chol <- tryCatch(chol(lhs), error = function(e) NULL)
+      if (!is.null(lhs.chol)) {
+        if (try > 1 && info)
+          cat(sprintf("\n gamma_update: lhs not PD at damping = %.2e; recovered after increasing damping to %.2e (try %d/%d)",
+                      mu0, mu, try, max_damping_tries))
+        break
+      }
+      mu <- if (mu > 0) mu * damping_growth else 1e-10 * mean(abs(diag(base)))
+    }
+    eig <- NULL
+    if (eigen_lhs) {
+      eig <- eigen(lhs, only.values = TRUE)$values
+      if (info) cat("\n the minimum eigenvalue of the lhs is: ", min(eig))
+    }
+    if (is.null(lhs.chol)) {
+      if (info)
+        cat(sprintf("\n gamma_update: lhs still not PD after %d damping increases (up to %.2e) -- falling back to pseudo-inverse solve",
+                    max_damping_tries, mu))
+      p <- - as.numeric(MASS::ginv(lhs) %*% g)
+      eig <- NULL
+    } else {
+      p <- - as.numeric(backsolve(lhs.chol, forwardsolve(t(lhs.chol), g)))
+    }
+    list(p = p, mu = mu, eig = eig)
+  }
+
+  dir <- solve_dir(damping, info)
+
+  # ---- full step ----
+  if (!step_control) {
+    new <- tools$state(gamma_k + dir$p)
+    return(list(state = new, gamma = new$gamma, t = 1, mu = dir$mu, ok = TRUE, lhs_eig_val = dir$eig))
+  }
+
+  # ---- step control ----
+  A0 <- st$crit + rho / 2 * sum((Rg - c_k)^2)
+  s  <- mean(diag(base))
+  mu <- dir$mu
+
+  for (attempt in 0:lm_tries) {
+    if (attempt > 0) {
+      mu  <- if (attempt == 1) max(damping, 1e-4 * s) else mu * lm_growth
+      dir <- solve_dir(mu, FALSE)
+      mu  <- dir$mu
+    }
+    p     <- dir$p
+    Rp    <- as.numeric(R %*% p)
+    slope <- sum(g * p)
+    if (!is.finite(slope) || slope >= 0) next
+
+    try_step <- function(t) {
+      new <- tools$state(gamma_k + t * p)
+      new$A <- new$crit + rho / 2 * sum((Rg + t * Rp - c_k)^2)
+      new
+    }
+
+    # backtracking on A
+    t_k <- 1
+    repeat {
+      new <- try_step(t_k)
+      if (is.finite(new$A) && new$A <= A0 + armijo * t_k * slope) break
+      t_k <- t_k / 2
+      if (t_k < min_step) break
+    }
+    if (t_k < min_step) next
+
+    # refinement of the step length by quadratic interpolation
+    # curv <- new$A - A0 - slope * t_k                    # = 0.5 * t_k^2 * curvature of A along p
+    # if (is.finite(curv) && curv > 0) {
+    #   t_q <- - slope * t_k^2 / (2 * curv)
+    #   if (t_q > 0.1 * t_k && t_q < 0.95 * t_k) {
+    #     new_q <- try_step(t_q)
+    #     if (is.finite(new_q$A) && new_q$A < new$A) { new <- new_q; t_k <- t_q }
+    #   }
+    # }
+    if (info && attempt > 0)
+      cat(sprintf("\n gamma_update: step accepted after %d Levenberg-Marquardt retries (mu = %.2e)", attempt, mu))
+    new$A <- NULL
+    return(list(state = new, gamma = new$gamma, t = t_k, mu = mu, ok = TRUE, lhs_eig_val = dir$eig))
+  }
+
+  list(state = st, gamma = gamma_k, t = 0, mu = mu, ok = FALSE, lhs_eig_val = dir$eig)
+}
+
+
+
 mef_gauss_newton <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r=0, Delta, maxiter=100,
                              eps_rel = 1e-8, eps_abs = 1e-8,
-                             step_control = FALSE, gamma_init = NULL,
+                             step_control = FALSE,
+                             curvature = c("exact", "H"),
+                             gamma_init = NULL,
                              armijo = 1e-4, min_step = 1e-10, eps_crit = 1e-12,
-                             jacobian = c("exact", "exact_block", "exact_B2", "commute_fast", "commute_base")){
+                             lm_tries = 5, lm_growth = 10, damping = 1e-8,
+                             jacobian = c("exact", "exact_block", "exact_B2", "commute_fast", "commute_base"),
+                             verbose = FALSE){
 
-  # Solves the (constrained, unpenalized) martingale estimating equations for gamma via
-  # Gauss-Newton -- equivalent to cal_mef_admm() with lambda = 0 (no penalty terms).
+  # Solves the (constrained, unpenalized) martingale estimating equations G_n(gamma) = 0 by
+  # Gauss-Newton on F(gamma) = 0.5 * ||G_n(gamma)||^2 -- equivalent to cal_mef_admm() with
+  # lambda = 0 (no penalty terms). Every step is computed by gamma_update() (with rho = 0);
+  # the building blocks come from cgrou_mef_tools().
   #
   #   *Y*        : [ d x nT ]   matrix    observed time series
   #   *R*        : [ d^2 x q ]  matrix    matrix of parameter constraints
   #   *RtR*      : [ q x q ]    matrix    R'R
-  #   *R_sparse* : R as sparse matrix     if NULL, the dense matrix is used to compute Jk
+  #   *R_sparse* : R as sparse matrix     if NULL, the dense matrix is used
   #   *vec.r*    : NULL or [ d^2 x 1 ]    vector of parameter shift; if NULL, set to zero
   #   *Delta*    : scalar                 time step size = 1 / sampling freq
-  #   *maxiter*  : scalar                 maximum number of Gauss-Newton iterations
+  #   *maxiter*  : scalar                 maximum number of iterations
   #   *eps_rel*, *eps_abs* : scalars      stop when sum((gamma - gamma_prev)^2) < eps_rel * sum(gamma_prev^2) + eps_abs
-  #   *step_control* : logical            FALSE (default): the original iteration, a full Newton
-  #                                       step on constrained_mef() = 0 at every iteration. Fine
-  #                                       for small Delta (0.1); diverges for large Delta (1).
-  #                                       TRUE: Gauss-Newton with step control on the least-squares
-  #                                       criterion, see below.
-  #   *gamma_init* : [ q x 1 ] or NULL    starting value (step_control = TRUE only); NULL = zero
-  #   *armijo*, *min_step* : scalars      constants of the backtracking (step_control = TRUE only)
+  #                                       (squared norms: 1e-8 means steps of about 1e-4)
+  #   *curvature* : "exact" or "H"        matrix K in gamma_update():
+  #                                       "exact" (default): the Jacobian J of G_n (compute_jac_mat(),
+  #                                         method `jacobian`). With rho = 0 the step is the Newton
+  #                                         step p = -J^{-1} G_n.
+  #                                       "H": the approximation H of cgrou_mef_tools() (no residual
+  #                                         term, first order in Delta): p = -H^{-1} G_n. Much cheaper
+  #                                         (J is never computed), same roots G_n = 0, slower
+  #                                         (linear) convergence.
+  #   *step_control* : logical            FALSE (default): full step at every iteration. Fine for small
+  #                                       Delta (0.1); may diverge for large Delta (1).
+  #                                       TRUE: Armijo backtracking on F, quadratic refinement and
+  #                                       Levenberg-Marquardt retries, see gamma_update().
+  #   *gamma_init* : [ q x 1 ] or NULL    starting value; NULL = zero
+  #   *armijo*, *min_step*, *lm_tries*, *lm_growth* : constants of the step control (step_control = TRUE)
   #   *eps_crit* : scalar                 step_control = TRUE only: also stop when an iteration
-  #                                       lowers S by less than eps_crit * S
-  #   *jacobian* : character              step_control = FALSE only: method of compute_jac_mat()
-  #                                       ("exact" default, "exact_block", "exact_B2", "commute_fast",
-  #                                       "commute_base"), with the matching estimating function:
-  #                                       constrained_mef(frechet = TRUE) for the "exact*" ones,
-  #                                       constrained_mef(frechet = FALSE) for the "commute_*" ones
-  #                                       (= the code before 2026-11-20). See cal_mef_admm().
+  #                                       lowers F by less than eps_crit * F
+  #   *damping*  : scalar                 Levenberg-Marquardt damping of gamma_update() (default 1e-8)
+  #   *jacobian* : character              pair (G_n, J) of cgrou_mef_tools(): "exact" (default),
+  #                                       "exact_block", "exact_B2" (exact G_n = constrained_mef(frechet = TRUE)),
+  #                                       "commute_fast", "commute_base" (first-order G_n and J =
+  #                                       the code before 2026-11-20). With curvature = "H" it only
+  #                                       chooses G_n.
   #
-  # step_control = TRUE
-  #   Minimises the least-squares criterion
-  #       S(gamma) = 0.5 * sum_t || Y_t - Phi(gamma) Y_{t-1} ||^2 ,   Phi(gamma) = expm(-Delta Q(gamma)),
-  #   whose gradient is the estimating function with the exact derivative of the matrix exponential:
-  #       grad S = Delta * R' vec( L(-Delta Q'; N) ),   N = sum_t (Y_t - Phi Y_{t-1}) Y_{t-1}',
-  #   L = expm_frechet(). constrained_mef() uses N Phi' in the place of L(-Delta Q'; N), which is
-  #   the same to first order in Delta, so for small Delta the two estimators are practically equal.
-  #   Each iteration:
-  #     1. direction p solving  H p = -grad S,  H = Delta^2 R' (D' x I) R,
-  #        D = sum_t (Phi Y_{t-1})(Phi Y_{t-1})'  (the D-term of compute_jac_mat(); positive
-  #        semidefinite, so p is always a descent direction for S);
-  #     2. step length t = 1, halved until  S(gamma + t p) <= S(gamma) + armijo * t * grad' p;
-  #     3. one refinement of t: the minimiser of the parabola through S(gamma), its slope and
-  #        S(gamma + t p) is tried and kept if it gives a smaller S. H leaves out the part of the
-  #        curvature that depends on the residuals; where that part is large the full step
-  #        overshoots and the iterates oscillate, and this refinement removes the oscillation.
-  #   S can only decrease, so the iteration cannot drift to the spurious solution with very large
-  #   mean reversion, where constrained_mef() vanishes but S is large.
+  # NOTE (step control and the spurious root). Step control makes F decrease at every iteration, so
+  #   the iterations cannot diverge or oscillate. It does NOT keep them away from other roots of
+  #   G_n: the spurious solution with very large mean reversion also has G_n = 0, i.e. F = 0. As a
+  #   check, the least-squares criterion S is recorded ($S) and a warning is given if S at the end is
+  #   larger than at the start. Also, F can have stationary points that are not roots (J'G_n = 0,
+  #   G_n != 0, J singular): there no step decreases F, and the fit ends with converged = FALSE
+  #   and stop_reason = "no_descent".
   #
   # OUTPUT
   #   list(gamma = [ q x 1 ] final estimate,
   #        gamma.hist = [ q x niter ] history of iterates,
   #        r_norm = [ niter ] vector, sum((gamma - gamma_prev)^2) at each iteration,
-  #        niter = number of iterations)
-  #   and, with step_control = TRUE:
-  #        converged   = TRUE if a stopping rule was met before maxiter,
-  #        criterion   = [ niter + 1 ] vector, S at the start and after each iteration,
-  #        step_length = [ niter ] vector, accepted step length t of each iteration,
-  #        grad_norm   = [ niter ] vector, norm of grad S at the start of each iteration
-  
+  #        niter = number of iterations,
+  #        converged   = TRUE if a stopping rule was met before maxiter (see stop_reason),
+  #        stop_reason = "step" (small step), "gain" (small decrease of F), "no_descent" (no step
+  #                      decreases F), "maxiter",
+  #        criterion   = [ niter + 1 ] vector, F = 0.5 ||G_n||^2 at the start and after each iteration,
+  #        S           = [ niter + 1 ] vector, least-squares criterion S at the same points,
+  #        G_norm      = [ niter ] vector, ||G_n|| at the start of each iteration,
+  #        step_length = [ niter ] vector, accepted step length (1 with step_control = FALSE),
+  #        lm_damping  = [ niter ] vector, damping mu of the accepted step,
+  #        step_control, curvature, jacobian)
 
   d  <- nrow(Y)
   nT <- dim(Y)[2]
   q  <- ncol(R)
-  
-  jacobian <- match.arg(jacobian)
-  # estimating function consistent with the Jacobian: exact (Frechet) G_n for the exact Jacobians,
-  # first-order G_n (constrained_mef(frechet = FALSE)) for the "commute_*" ones
-  frechet <- jacobian %in% c("exact", "exact_block", "exact_B2")
+
+  jacobian  <- match.arg(jacobian)
+  curvature <- match.arg(curvature)
 
   if(is.null(RtR)) RtR <- crossprod(R)
 
   if(is.null(R_sparse) && mean(R!=0) < 0.1)
     R_sparse <- Matrix::Matrix(R, sparse = TRUE)
-  
 
-  # ---- Gauss-Newton with step control on the least-squares criterion -------------------------
-  if (step_control) {
+  tools <- cgrou_mef_tools(Y, R, R_sparse = R_sparse, vec.r = vec.r, Delta = Delta, jacobian = jacobian)
+  zero  <- rep(0, d^2)
 
-    ls <- cgrou_ls_tools(Y, R, R_sparse = R_sparse, vec.r = vec.r, Delta = Delta)
-    Q_of   <- ls$Q
-    Phi_of <- ls$Phi
-    S_of   <- ls$S
+  gamma <- if (is.null(gamma_init)) rep(0, q) else as.numeric(gamma_init)
+  st    <- tools$state(gamma)
 
-    gamma <- if (is.null(gamma_init)) rep(0, q) else as.numeric(gamma_init)
-    Qm    <- Q_of(gamma)
-    Phi   <- Phi_of(Qm)
-    S_k   <- S_of(Phi)
+  gamma.hist  <- matrix(0, nrow = q, ncol = maxiter)
+  r_norm      <- numeric()
+  step_length <- numeric()
+  lm_damping  <- numeric()
+  G_norm      <- numeric()
+  criterion   <- st$crit
+  S_hist      <- st$S
+  converged   <- FALSE
+  stop_reason <- "maxiter"
 
-    gamma.hist  <- matrix(0, nrow = q, ncol = maxiter)
-    r_norm      <- numeric()
-    step_length <- numeric()
-    grad_norm   <- numeric()
-    criterion   <- S_k
-    converged   <- FALSE
-
-    for (k in 1:maxiter) {
-      gamma.hist[,k] <- gamma
-
-      # gradient of S
-      #grad <- ls$grad(Qm, Phi)
-      grad <- ls$grad(gamma)
-      grad_norm[k] <- sqrt(sum(grad^2))
-
-      # Gauss-Newton curvature (positive semidefinite) and direction
-      #H <- ls$H(Phi)
-      H <- ls$H(gamma)
-      ridge <- 1e-10 * mean(diag(H))
-      H.chol <- NULL
-      for (try in 1:8) {
-        H.chol <- tryCatch(chol(H + ridge * diag(q)), error = function(e) NULL)
-        if (!is.null(H.chol)) break
-        ridge <- ridge * 100
-      }
-      if (is.null(H.chol)) stop("mef_gauss_newton: the Gauss-Newton matrix is not positive definite")
-      p     <- - backsolve(H.chol, forwardsolve(t(H.chol), grad))
-      slope <- sum(grad * p)                              # < 0
-
-      # backtracking on S
-      t_k <- 1
-      repeat {
-        gamma_new <- gamma + t_k * p
-        Q_new     <- Q_of(gamma_new)
-        Phi_new   <- Phi_of(Q_new)
-        S_new     <- S_of(Phi_new)
-        if (is.finite(S_new) && S_new <= S_k + armijo * t_k * slope) break
-        t_k <- t_k / 2
-        if (t_k < min_step) break
-      }
-
-      # refinement of the step length by quadratic interpolation
-      if (t_k >= min_step) {
-        curv <- S_new - S_k - slope * t_k                 # = 0.5 * t_k^2 * curvature of S along p
-        if (is.finite(curv) && curv > 0) {
-          t_q <- - slope * t_k^2 / (2 * curv)
-          if (t_q > 0.1 * t_k && t_q < 0.95 * t_k) {
-            gamma_q <- gamma + t_q * p
-            Q_q     <- Q_of(gamma_q)
-            Phi_q   <- Phi_of(Q_q)
-            S_q     <- S_of(Phi_q)
-            if (is.finite(S_q) && S_q < S_new) {
-              t_k <- t_q; gamma_new <- gamma_q; Q_new <- Q_q; Phi_new <- Phi_q; S_new <- S_q
-            }
-          }
-        }
-      }
-
-      if (t_k < min_step) {
-        # no step decreases S any further: gamma is, to rounding error, a stationary point
-        converged <- TRUE
-        r_norm[k] <- 0
-        step_length[k] <- 0
-        criterion[k + 1] <- S_k
-        break
-      }
-
-      r_norm[k]        <- sum((gamma_new - gamma)^2)
-      step_length[k]   <- t_k
-      criterion[k + 1] <- S_new
-      small_step <- r_norm[k] < eps_rel * sum(gamma^2) + eps_abs
-      small_gain <- (S_k - S_new) < eps_crit * abs(S_k)
-
-      gamma <- gamma_new; Qm <- Q_new; Phi <- Phi_new; S_k <- S_new
-
-      if (small_step || small_gain) { converged <- TRUE; break }
-    }
-
-    return(list(gamma = gamma, gamma.hist = gamma.hist[, 1:k, drop = FALSE], r_norm = r_norm, niter = k,
-                converged = converged, criterion = criterion,
-                step_length = step_length, grad_norm = grad_norm))
-  }
-
-
-  # ---- original iteration: full Newton step on the estimating function ------------------------
-  
-  # Initialize
-  gamma <- rep(0, q)
-  gamma.hist <- matrix(0, nrow = q, ncol = maxiter)
-  r_norm <- numeric()
-  
-
-  
   for (k in 1:maxiter) {
-    #cat("\n iter : ", k)
-    gamma_k <- gamma
-    gamma.hist[,k] <- gamma_k
-    
-    
-    # gamma-update
-    J_k <- compute_jac_mat(gamma_k, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r, compute = jacobian)
-    resid_k <- constrained_mef(gamma_k, Y, Delta, R, vec.r, frechet = frechet)
-    gamma <- gamma_update(gamma_k, J_k, resid_k, R, RtR = RtR,
-                          z_k = rep(0, d^2), u_k = rep(0, d^2), rho = 0,
-                          damping = 1e-8, info = FALSE)$gamma
-    
-    r_norm[k] <- sum((gamma - gamma_k)^2)
-    delta_k <- eps_rel * sum(gamma_k^2) + eps_abs
-    if (r_norm[k] < delta_k) {
-      gamma.hist <- gamma.hist[, 1:k, drop = FALSE]
-      r_norm <- r_norm[1:k]
+    gamma.hist[,k] <- st$gamma
+    G_norm[k] <- sqrt(sum(st$G^2))
+
+    K    <- tools$curv(st, curvature)
+    step <- gamma_update(st, K, tools, R, RtR, zero, zero, rho = 0,
+                         damping = damping, step_control = step_control,
+                         armijo = armijo, min_step = min_step,
+                         lm_tries = lm_tries, lm_growth = lm_growth, info = verbose)
+
+    if (!step$ok) {
+      # no step decreases F: gamma is a stationary point of F (to rounding error)
+      r_norm[k] <- 0; step_length[k] <- 0; lm_damping[k] <- step$mu
+      criterion[k + 1] <- st$crit; S_hist[k + 1] <- st$S
+      stop_reason <- "no_descent"
+      # a root if ||G_n|| has fallen by a factor 1e6 (F by 1e12) -- otherwise a stationary point
+      # of F that is not a root, or (curvature = "H") a direction that is not a descent direction
+      converged <- st$crit <= 1e-12 * criterion[1]
       break
     }
+
+    new <- step$state
+    r_norm[k]        <- sum((new$gamma - st$gamma)^2)
+    step_length[k]   <- step$t
+    lm_damping[k]    <- step$mu
+    criterion[k + 1] <- new$crit
+    S_hist[k + 1]    <- new$S
+
+    small_step <- r_norm[k] < eps_rel * sum(st$gamma^2) + eps_abs
+    small_gain <- step_control && (st$crit - new$crit) < eps_crit * abs(st$crit)
+
+    st <- new
+
+    if (small_step) { converged <- TRUE; stop_reason <- "step"; break }
+    if (small_gain) { converged <- TRUE; stop_reason <- "gain"; break }
   }
-  
-  return(list(gamma = gamma, gamma.hist = gamma.hist, r_norm = r_norm, niter = k, jacobian = jacobian))
-  
-  
-    
+
+  if (stop_reason == "no_descent" && !converged)
+    warning(sprintf("mef_gauss_newton: no step decreases 0.5 ||G_n||^2, but ||G_n|| has only fallen from %.3g to %.3g: stationary point of ||G_n||^2 that is not a root%s",
+                    sqrt(2 * criterion[1]), sqrt(2 * st$crit),
+                    if (curvature == "H") ", or H is a poor approximation of J here (try curvature = \"exact\")" else ""))
+  if (is.finite(st$S) && st$S > S_hist[1])
+    warning(sprintf("mef_gauss_newton: the least-squares criterion S increased from %.6g (start) to %.6g: the fit may have converged to a spurious root of G_n",
+                    S_hist[1], st$S))
+
+  return(list(gamma = st$gamma, gamma.hist = gamma.hist[, 1:k, drop = FALSE], r_norm = r_norm, niter = k,
+              converged = converged, stop_reason = stop_reason,
+              criterion = criterion, S = S_hist, G_norm = G_norm,
+              step_length = step_length, lm_damping = lm_damping,
+              step_control = step_control, curvature = curvature, jacobian = jacobian))
 }
+
 
 
 compute_adaptive_weights <- function(kappahat,
@@ -1278,169 +1328,127 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
                          abstol = 1e-6, reltol = 1e-6,
                          scale_by_n = FALSE,
                          step_control = FALSE,
+                         curvature = c("exact", "H"),
                          jacobian = c("exact", "exact_block", "exact_B2", "commute_fast", "commute_base"),
                          armijo = 1e-4, min_step = 1e-10,
+                         lm_tries = 5, lm_growth = 10,
                          rho_range = c(1/4, 1e4),
                          sign_constraint = "nonneg",
                          br = FALSE){
-  
+
   if(br) browser()
 
+  # Penalised MEF estimator by ADMM:
+  #     min_{gamma, z}  0.5 * ||G_n(gamma)||^2 + lambda * sum(w * |z|)
+  #     s.t.  R gamma = z,  s_j z_j >= 0 (sign_constraint),
+  # G_n = estimating function of cgrou_mef_tools() (= constrained_mef()).
+  # Each iteration: gamma-update (one step of gamma_update() on
+  #     A(gamma) = 0.5 ||G_n(gamma)||^2 + rho/2 ||R gamma - z + u||^2),
+  # z-update (prox_signed_weighted_l1()), u-update.
+  #
   # INPUTS
   #  * Y *         [ n.nodes x n.obs ]   observed time series
-  #  * R *         [ n.nodes^2 x q ]     matrix of parameter constraints, q = number of free
-  #                                      parameters (doc FIXED: previously stated the transposed
-  #                                      [q x n.nodes^2], inconsistent with every call site, e.g.
-  #                                      R %*% gamma requires ncol(R) == q)
+  #  * R *         [ n.nodes^2 x q ]     matrix of parameter constraints, q = number of free parameters
   #  * RtR *       [ q x q ]             R'R
-  #  * R_sparse *  R as sparse matrix    if NULL, the dense matrix is used to compute Jk
+  #  * R_sparse *  R as sparse matrix    if NULL, the dense matrix is used
   #  * vec.r *     [ n.nodes^2 x 1 ]     vector of parameter shift; default is zero
   #  * Delta *     scalar                time step size = 1 / sampling freq
   #  * lambda *    scalar                L1 penalty strength on R %*% gamma (>= 0)
   #  * scale_by_n * logical              scale on which lambda is given.
   #                                      FALSE (default): the criterion is
   #                                        0.5 * ||G_n(gamma)||^2 + lambda * sum(w * |R gamma|),
-  #                                      with G_n = constrained_mef(), a SUM over the nT - 1
-  #                                      transitions, so the same lambda is a weaker penalty
-  #                                      in a longer sample.
-  #                                      TRUE: lambda refers to the AVERAGED estimating
-  #                                      function G_n / (nT - 1):
-  #                                        0.5 * ||G_n(gamma) / (nT - 1)||^2 + lambda * sum(w * |R gamma|).
-  #                                      Multiplying this by (nT - 1)^2 gives the first form
-  #                                      with lambda * (nT - 1)^2, so this is what the algorithm
-  #                                      uses: same estimator, only lambda is relabelled so
-  #                                      that one grid is comparable across sample sizes
-  #                                      (and across the folds of cv_cal_mef()).
-  #  * step_control * logical            how gamma is updated, and which criterion is penalised.
-  #                                      FALSE (default): the original algorithm. The criterion is
-  #                                        0.5 * ||G_n(gamma)||^2 + lambda * sum(w * |R gamma|),
-  #                                      and each ADMM iteration takes one full step on its
-  #                                      linearisation (gamma_update()). Diverges for large Delta.
-  #                                      TRUE: the criterion is the penalised LEAST-SQUARES criterion
-  #                                        S(gamma) + lambda * sum(w * |R gamma|),
-  #                                        S(gamma) = 0.5 * sum_t ||Y_t - Phi(gamma) Y_{t-1}||^2,
-  #                                      and each ADMM iteration takes one Gauss-Newton step with
-  #                                      step control on
-  #                                        A(gamma) = S(gamma) + rho/2 * ||R gamma - z + u||^2 :
-  #                                        direction from (H + rho R'R) p = -grad A, with H the
-  #                                        positive semidefinite curvature of cgrou_ls_tools();
-  #                                        step length 1, halved until A decreases enough (Armijo),
-  #                                        then refined once by quadratic interpolation
-  #                                      (same step as mef_gauss_newton(step_control = TRUE)).
-  #                                      The first-stage fit then also uses step control.
-  #                                      This is a DIFFERENT estimator from step_control = FALSE:
-  #                                      S grows like nT, ||G_n||^2 like nT^2, and the two
-  #                                      criteria weigh the parameters differently, so lambda is
-  #                                      not comparable between the two. With scale_by_n = TRUE,
-  #                                      lambda then refers to S / (nT - 1) and the algorithm
-  #                                      uses lambda * (nT - 1).
-  #  * jacobian *  character             step_control = FALSE only (ignored with TRUE): how the
-  #                                      Jacobian J_k of G_n is computed, and which G_n goes with it.
-  #                                      Used in every ADMM iteration, for rho = "auto", and in the
-  #                                      first-stage fit (fit_adapt = TRUE), so the whole call uses
-  #                                      one method:
+  #                                      with G_n a SUM over the nT - 1 transitions, so the same
+  #                                      lambda is a weaker penalty in a longer sample.
+  #                                      TRUE: lambda refers to the AVERAGED estimating function:
+  #                                        0.5 * ||G_n(gamma) / (nT - 1)||^2 + lambda * sum(w * |R gamma|),
+  #                                      i.e. the algorithm uses lambda * (nT - 1)^2.
+  #                                      (Before 2026-11-30, step_control = TRUE minimised the
+  #                                      least-squares criterion S and used lambda * (nT - 1).)
+  #  * curvature * "exact" or "H"        matrix K of the gamma-update system
+  #                                        (K'K + rho R'R) p = -(K'G_n + rho R'(R gamma - z + u)):
+  #                                      "exact" (default): the Jacobian J of G_n (method `jacobian`).
+  #                                        K'G_n is the exact gradient of 0.5 ||G_n||^2.
+  #                                      "H": the approximation H of cgrou_mef_tools() (no residual
+  #                                        term, first order in Delta), in the lhs AND in the rhs.
+  #                                        Much cheaper (J is never computed). With lambda > 0 the
+  #                                        fixed point solves H'G_n + rho R'u = 0 instead of
+  #                                        J'G_n + rho R'u = 0, so the estimate is NOT the same as
+  #                                        with "exact" (it is with lambda = 0: G_n = 0); and the
+  #                                        direction need not decrease 0.5 ||G_n||^2.
+  #  * step_control * logical            FALSE (default): each ADMM iteration takes the full step of
+  #                                      gamma_update(). Diverges for large Delta.
+  #                                      TRUE: the step is controlled on A (Armijo backtracking,
+  #                                      quadratic refinement, Levenberg-Marquardt retries; see
+  #                                      gamma_update()); if no step decreases A, gamma is kept
+  #                                      and z, u are still updated. The first-stage fit then also
+  #                                      uses step control. Same estimator as FALSE.
+  #  * jacobian *  character             pair (G_n, J) of cgrou_mef_tools(), used in every ADMM
+  #                                      iteration, for rho = "auto", and in the first-stage fit:
   #                                      "exact" (default): exact Jacobian from the eigendecomposition
   #                                        of -Delta Q (compute_jac_mat_eig()), G_n with the exact
   #                                        derivative (constrained_mef(frechet = TRUE)).
-  #                                      "exact_block": the same Jacobian and G_n, computed with the
-  #                                        block-matrix exponentials (the code of 2026-11-20 to
-  #                                        2026-11-25; ~20x slower). Same fit up to rounding.
-  #                                      "exact_B2": as "exact_block", B_2 built explicitly (small
-  #                                        examples only).
+  #                                      "exact_block": the same, with block-matrix exponentials (~20x slower).
+  #                                      "exact_B2": as "exact_block", B_2 built explicitly (small examples only).
   #                                      "commute_fast" / "commute_base": first-order Jacobian and
   #                                        first-order G_n (constrained_mef(frechet = FALSE)), i.e. the
-  #                                        algorithm before 2026-11-20: reproduces the earlier fits.
-  #                                      The method is returned in the output ($jacobian).
-  #  * armijo, min_step * scalars        constants of the backtracking (step_control = TRUE only)
+  #                                        algorithm before 2026-11-20.
+  #                                      With curvature = "H" it only chooses G_n.
+  #  * armijo, min_step, lm_tries, lm_growth * constants of the step control (step_control = TRUE)
   #  * rho_range * [ 2 x 1 ]             step_control = TRUE only: the doubling/halving rule keeps
   #                                      rho between rho_range[1] and rho_range[2] times
-  #                                      trace(H) / trace(R'R), the scale of the curvature of S at
-  #                                      the starting value. Without the lower limit, with a small
-  #                                      lambda the rule kept halving rho until gamma was hardly
-  #                                      tied to z any more, and the iterations wandered off.
+  #                                      trace(K'K) / trace(R'R) at the starting value.
   #  * rho *       scalar or "auto"      initial ADMM penalty parameter. It does not change
   #                                      the solution, only how fast the iterations reach it.
-  #                                      "auto": sum(J^2) / sum(R^2) at the starting value,
-  #                                      i.e. trace(J'J) / trace(R'R), which puts the two
-  #                                      terms of the gamma-update system J'J + rho * R'R on
-  #                                      the same scale whatever nT, Delta and d are
-  #                                      (with step_control = TRUE: trace(H) / trace(R'R)).
+  #                                      "auto": trace(K'K) / trace(R'R) at the starting value,
+  #                                      which puts the two terms of K'K + rho * R'R on the same scale.
   #  * fit_adapt * FALSE, TRUE, or       FALSE: no adaptive weighting (w_diag = I).
   #                [ n.nodes^2 x 1 ]     TRUE: adaptive weights are estimated from Y via an
-  #                vector                unconstrained (Gauss-Newton) fit, then rho_adapt is
-  #                                      applied (adaptive lasso). Fixed vector: first steg fit
-  #                                      (not weights).
-  #  * rho_adapt *  scalar               adaptive-lasso exponent applied to the Gauss-Newton fit
-  #                                      when weights == TRUE (ignored otherwise)
-  #  * weight_eps * scalar               floor added before the adaptive weight's
-  #                                      negative power, weights = (abs(R %*% gamma.mef) + weight_eps)
-  #                                      ^(-rho_adapt). Needed because R often has structural zero
-  #                                      entries (e.g. non-edges of a graph), which makes some
-  #                                      entries of R %*% gamma.mef exactly 0 regardless of gamma --
-  #                                      raising 0 to a negative power gives Inf, which then makes
-  #                                      w_diag (and the whole ADMM linear system) blow up. Confirmed
-  #                                      this actually happens on a plain 4-node ring graph, not just
-  #                                      pathological inputs -- see the note further down.
-  #  * damping *   scalar                Levenberg-Marquardt style damping added to the gamma-update
-  #                                      linear system, for numerical stability
+  #                vector                unconstrained fit (mef_gauss_newton(), same step_control,
+  #                                      curvature and jacobian), then rho_adapt is applied
+  #                                      (adaptive lasso). Fixed vector: first-step fit (not weights).
+  #  * rho_adapt *  scalar               adaptive-lasso exponent
+  #  * weight_eps * scalar               floor added before the adaptive weight's negative power,
+  #                                      weights = (abs(R %*% gamma.mef) + weight_eps)^(-rho_adapt)
+  #                                      (R often has structural zeros, which would give Inf weights)
+  #  * damping *   scalar                Levenberg-Marquardt damping of gamma_update()
   #  * maxiter *   scalar                maximum number of ADMM iterations
   #  * abstol, reltol * scalars          absolute/relative tolerances for the primal/dual
   #                                      residual stopping rule
   #  * sign_constraint * "nonneg",       sign constraint on z = R gamma (= vec(Q) - vec.r), imposed
-  #                      "none", or      in the z-update. The problem solved is
-  #                      [ n.nodes^2 x 1 ]   min  f(gamma) + lambda * sum(w * |z|)
-  #                      vector with         s.t. R gamma = z,  s_j z_j >= 0 for every j,
-  #                      entries in      with f the criterion of step_control and s the sign vector.
-  #                      {1, 0, -1}      "nonneg" (default): s = 1, all entries of Q - vec.r >= 0;
-  #                                        the original algorithm, identical results.
-  #                                      "none": s = 0, no sign constraint; the z-update is
-  #                                        plain (weighted) soft-thresholding.
-  #                                      vector s: z_j >= 0 where s_j = 1, z_j <= 0 where s_j = -1,
-  #                                        z_j free where s_j = 0. E.g. with
-  #                                        s <- ifelse(c(diag(n.nodes)) == 1, 1, 0)
-  #                                        the diagonal of Q stays >= 0 and the off-diagonal is free;
-  #                                        with ifelse(c(diag(n.nodes)) == 1, 1, -1) the off-diagonal
-  #                                        is <= 0. A scalar (1, 0 or -1) is recycled.
-  #                                      Why it matters: with build_basis_nemo() all off-diagonal
-  #                                      rows of Q share one sum (the network effect), so "nonneg"
-  #                                      forces the network effect to be >= 0, and when the data want
-  #                                      it negative every off-diagonal entry is set to 0.
-  #                                      Argument of cv_cal_mef() too; bic_cal_mef() passes it on
-  #                                      through `...`.
-  
-  
+  #                      "none", or      in the z-update, s_j z_j >= 0:
+  #                      [ n.nodes^2 x 1 ]   "nonneg" (default): s = 1;  "none": s = 0;
+  #                      vector in {1,0,-1}  vector s: z_j >= 0 where s_j = 1, <= 0 where s_j = -1,
+  #                                          free where s_j = 0. A scalar is recycled.
+  #                                      With build_basis_nemo() all off-diagonal rows of Q share one
+  #                                      sum (the network effect), so "nonneg" forces it to be >= 0.
+
   # OUTPUTS
-  #  * gamma * [ q x 1 ]
-  #  * z *     [ n.nodes^2 x 1 ]
-  #  * u *     [ n.nodes^2 x 1 ]
+  #  * gamma * [ q x 1 ];  * z *, * u * [ n.nodes^2 x 1 ]
   #  * rho_admm_history * [ niter x 1 ]  ADMM penalty rho used at each iteration
-  #                       (rho_admm_history[1] is the input `rho`). Use it to check that rho
-  #                       stops changing after a few iterations, e.g.
-  #                       max(which(diff(fit$rho_admm_history) != 0)) + 1  = last iteration
-  #                       that started with a new rho (-Inf if rho never changed)
-  #  * sign_constraint * [ n.nodes^2 x 1 ]  sign vector s used in the z-update (1, 0 or -1)
-  
+  #  * sign_constraint * [ n.nodes^2 x 1 ]  sign vector s used in the z-update
+  #  * J *         curvature K at the last iteration;  * resids * [ q x niter ] G_n at each iteration
+  #  * criterion * [ niter + 1 ] 0.5 ||G_n||^2;  * S * [ niter + 1 ] least-squares criterion (monitoring)
+  #  * step_length *, * lm_damping * [ niter ] accepted step length (0 = no step) and LM damping
+
   R <- as.matrix(R)
-  
+
   d  <- nrow(Y)
   nT <- dim(Y)[2]
   q  <- ncol(R)
 
-  jacobian <- match.arg(jacobian)
-  # estimating function consistent with the Jacobian: exact (Frechet) G_n for the exact Jacobians,
-  # first-order G_n (constrained_mef(frechet = FALSE)) for the "commute_*" ones
-  frechet <- jacobian %in% c("exact", "exact_block", "exact_B2")
+  jacobian  <- match.arg(jacobian)
+  curvature <- match.arg(curvature)
 
   # sign vector of the z-update (see sign_constraint above)
   sgn <- resolve_sign_constraint(sign_constraint, d)
-  
+
   if(is.null(RtR))
     RtR <- crossprod(R)
-  
+
   if(is.null(R_sparse) && mean(R!=0) < 0.1)
     R_sparse <- Matrix::Matrix(R, sparse = TRUE)
-  
-  
+
+
   # COMPUTE ADAPTIVE WEIGHTS
   if(!isFALSE(fit_adapt)){
     if(isTRUE(fit_adapt)){
@@ -1449,6 +1457,7 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
                                        Delta = Delta,
                                        maxiter = maxiter.mef,
                                        step_control = step_control,
+                                       curvature = curvature,
                                        jacobian = jacobian)$gamma
       kappa_adapt <- R %*% gamma_adapt + vec.r
       weights <- compute_adaptive_weights(kappa_adapt,
@@ -1462,8 +1471,8 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
         gamma_adapt <- fit_adapt
         kappa_adapt <- R %*% gamma_adapt + vec.r
       } else if(length(fit_adapt) == d^2)
-        kappa_adapt <- fit_adapt 
-        
+        kappa_adapt <- fit_adapt
+
       weights <- compute_adaptive_weights(kappa_adapt,
                                           weight_eps = weight_eps,
                                           rho_adapt = rho_adapt)
@@ -1472,225 +1481,131 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
         cat("\n Adaptive weights have been computed from a given estimator. \n")
     }
   } else{
-    # FIXED: `weights` was undefined here, so fit_adapt = FALSE (plain lasso) failed in the z-update
     weights <- rep(1, d^2)
     w_diag = diag(d^2)
   }
-  
-  
-  
+
+
+
   # INITIALIZE
-  gamma       <- if (exists("gamma_adapt", inherits = FALSE)) gamma_adapt else rep(0, q)   # FIXED: inherits = FALSE, so a global `gamma_adapt` is never picked up
+  gamma       <- if (exists("gamma_adapt", inherits = FALSE)) as.numeric(gamma_adapt) else rep(0, q)
   gamma.hist  <- matrix(NA, nrow = q, ncol = maxiter)
   resids      <- matrix(NA, nrow = q, ncol = maxiter)
   z           <- rep(0, d^2)
   u           <- rep(0, d^2)
 
-  # least-squares criterion and its state at the current gamma (step_control = TRUE)
-  criterion   <- NULL
-  step_length <- NULL
-  if (step_control) {
-    ls    <- cgrou_ls_tools(Y, R, R_sparse = R_sparse, vec.r = vec.r, Delta = Delta)
-    gamma <- as.numeric(gamma)
-    Qm    <- ls$Q(gamma)
-    Phi   <- ls$Phi(Qm)
-    S_cur <- ls$S(Phi)
-    criterion   <- S_cur
-    step_length <- numeric()
-  }
+  tools <- cgrou_mef_tools(Y, R, R_sparse = R_sparse, vec.r = vec.r, Delta = Delta, jacobian = jacobian)
+  st    <- tools$state(gamma)
+  K_k   <- tools$curv(st, curvature)                   # curvature at the starting value
 
-  # lambda on the scale the algorithm works on (see scale_by_n and step_control above)
-  lambda_used <- if (!isTRUE(scale_by_n)) lambda else
-                 if (step_control) lambda * (nT - 1) else lambda * (nT - 1)^2
+  criterion   <- st$crit
+  S_hist      <- st$S
+  step_length <- numeric()
+  lm_damping  <- numeric()
 
-  # scale of the curvature of S: reference for rho (step_control = TRUE)
-  rho_ref <- NULL
-  if (step_control) {
-    rho_ref <- sum(diag(ls$H(Phi))) / sum(R^2)
-    if (!is.finite(rho_ref) || rho_ref <= 0) rho_ref <- 1
-  }
+  # lambda on the scale the algorithm works on (see scale_by_n above)
+  lambda_used <- if (!isTRUE(scale_by_n)) lambda else lambda * (nT - 1)^2
 
-  # initial ADMM penalty
-  if (identical(rho, "auto")) {
-    if (step_control) {
-      rho <- rho_ref
-    } else {
-      J_0 <- compute_jac_mat(gamma, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r, compute = jacobian)
-      rho <- sum(J_0^2) / sum(R^2)
-    }
-    if (!is.finite(rho) || rho <= 0) rho <- 1
-  }
-  
+  # scale of K'K relative to R'R: initial rho ("auto") and reference for rho_range (step_control)
+  rho_scale <- sum(K_k^2) / sum(R^2)
+  if (!is.finite(rho_scale) || rho_scale <= 0) rho_scale <- 1
+  rho_ref <- if (step_control) rho_scale else NULL
+
+  if (identical(rho, "auto")) rho <- rho_scale
+
   if(gamma_update_eigen_lhs)
     lhs_eig_val <- matrix(NA, nrow = q, ncol = maxiter)
   else
     lhs_eig_val <- NULL
-  
+
   if(Jk_eigen)
     Jk_eig_val  <- matrix(NA, nrow = q, ncol = maxiter)
   else
     Jk_eig_val <- NULL
-  
+
   r_norm <- s_norm <- numeric()
   rho_admm_history <- numeric()
-  
 
-  
+
+
   # ITERATIVE ALGORITHM
   for (k in 1:maxiter) {
-    
+
     if( verbose && (k%%100)==0 )
       cat("\n ===== iter : ", k, "  ===== \n")
-    gamma_k <- gamma
+    gamma_k <- st$gamma
     gamma.hist[,k] <- gamma_k
     z_k <- z
     u_k <- u
     rho_admm_history[k] <- rho   # rho used in this iteration
-    
-    if (step_control) {
 
-      # gamma-update: one Gauss-Newton step with step control on
-      #   A(gamma) = S(gamma) + rho/2 * || R gamma - z_k + u_k ||^2
-      grad_S <- ls$grad(Qm, Phi)
-      J_k    <- ls$H(Phi)                                  # curvature of S (returned as `J`)
-      resid_k <- grad_S
-      resids[,k] <- resid_k
-      if(Jk_eigen)
-        Jk_eig_val[,k] <- eigen(J_k, symmetric = TRUE, only.values = TRUE)$values
-
-      Rg_k <- as.numeric(R %*% gamma_k)
-      c_k  <- as.numeric(z_k) - as.numeric(u_k)            # A penalises || R gamma - c_k ||^2
-      grad_A <- grad_S + rho * as.numeric(crossprod(R, Rg_k - c_k))
-      A_k    <- S_cur + rho / 2 * sum((Rg_k - c_k)^2)
-
-      lhs   <- J_k + rho * RtR
-      ridge <- max(damping, 1e-10 * mean(diag(lhs)))
-      lhs.chol <- NULL
-      for (try in 1:8) {
-        lhs.chol <- tryCatch(chol(lhs + ridge * diag(q)), error = function(e) NULL)
-        if (!is.null(lhs.chol)) break
-        ridge <- ridge * 100
-      }
-      if (is.null(lhs.chol)) {
-        cat(sprintf("\n gamma update failed at iter %d: H + rho R'R is not positive definite", k))
-        break
-      }
-      if(gamma_update_eigen_lhs)
-        lhs_eig_val[,k] <- eigen(lhs, symmetric = TRUE, only.values = TRUE)$values
-
-      p     <- - backsolve(lhs.chol, forwardsolve(t(lhs.chol), grad_A))
-      Rp    <- as.numeric(R %*% p)
-      slope <- sum(grad_A * p)                             # < 0
-
-      try_step <- function(t) {
-        g  <- gamma_k + t * p
-        Qt <- ls$Q(g); Pt <- ls$Phi(Qt); St <- ls$S(Pt)
-        list(gamma = g, Q = Qt, Phi = Pt, S = St, A = St + rho / 2 * sum((Rg_k + t * Rp - c_k)^2))
-      }
-
-      # backtracking on A
-      t_k <- 1
-      repeat {
-        new <- try_step(t_k)
-        if (is.finite(new$A) && new$A <= A_k + armijo * t_k * slope) break
-        t_k <- t_k / 2
-        if (t_k < min_step) break
-      }
-
-      if (t_k < min_step) {
-        # no step decreases A: gamma is kept, z and u are still updated below
-        step_length[k] <- 0
-      } else {
-        # refinement of the step length by quadratic interpolation
-        curv <- new$A - A_k - slope * t_k
-        if (is.finite(curv) && curv > 0) {
-          t_q <- - slope * t_k^2 / (2 * curv)
-          if (t_q > 0.1 * t_k && t_q < 0.95 * t_k) {
-            new_q <- try_step(t_q)
-            if (is.finite(new_q$A) && new_q$A < new$A) { new <- new_q; t_k <- t_q }
-          }
-        }
-        gamma <- new$gamma; Qm <- new$Q; Phi <- new$Phi; S_cur <- new$S
-        step_length[k] <- t_k
-      }
-      criterion[k + 1] <- S_cur
-
-    } else {
-
-      # gamma-update
-      J_k <- compute_jac_mat(gamma_k, Y, Delta, R, R_sparse = R_sparse, vec.r = vec.r, compute = jacobian)
-      if(Jk_eigen){
-        Jk_vals <- tryCatch(
-          eigen(J_k, only.values = TRUE)$values,
-          error = function(e){
-            cat(sprintf("\n eigenvalues of Jk failed iter %d: %s", k, conditionMessage(e)))
-            NULL
-          }
-        )
-        if(is.null(Jk_vals))
-          break
-        Jk_eig_val[,k] = Jk_vals
-      }
-    
-      resid_k <- constrained_mef(gamma_k, Y, Delta, R, vec.r, frechet = frechet)
-      resids[,k] <- resid_k
-    
-      gamma_upd <- tryCatch(
-        gamma_update(gamma_k, J_k, resid_k, R, RtR = RtR, z_k, u_k, rho, damping = damping,
-                     info = (verbose && (k%%100)==0), eigen_lhs = gamma_update_eigen_lhs),
-        error = function(e) {
-          cat(sprintf("\n gamma_update failed at iter %d: %s", k, conditionMessage(e)))
-          list(gamma = NULL, lhs_eig_val = NA)   # same fields as the success path
+    # gamma-update
+    if (k > 1) K_k <- tools$curv(st, curvature)
+    resids[,k] <- st$G
+    if(Jk_eigen){
+      Jk_vals <- tryCatch(
+        eigen(K_k, only.values = TRUE)$values,
+        error = function(e){
+          cat(sprintf("\n eigenvalues of Jk failed iter %d: %s", k, conditionMessage(e)))
+          NULL
         }
       )
-      gamma           <- gamma_upd$gamma
-      if (is.null(gamma)) {
-        #cat(sprintf("\n gamma_update failed at iter %d -- stopping early, keeping last valid gamma", k))
-        gamma <- gamma_k
+      if(is.null(Jk_vals))
         break
-      }
-      if(gamma_update_eigen_lhs){
-        if(is.null(gamma_upd$lhs_eig_val))
-          break
-        lhs_eig_val[,k] <- gamma_upd$lhs_eig_val
-      }
-    
-    
+      Jk_eig_val[,k] = Jk_vals
     }
 
+    step <- tryCatch(
+      gamma_update(st, K_k, tools, R, RtR, z_k, u_k, rho,
+                       damping = damping, step_control = step_control,
+                       armijo = armijo, min_step = min_step,
+                       lm_tries = lm_tries, lm_growth = lm_growth,
+                       info = (verbose && (k%%100)==0), eigen_lhs = gamma_update_eigen_lhs),
+      error = function(e) {
+        cat(sprintf("\n gamma_update failed at iter %d: %s", k, conditionMessage(e)))
+        NULL
+      }
+    )
+    if (is.null(step)) break                          # keep the last valid gamma
+
+    if(gamma_update_eigen_lhs){
+      if(is.null(step$lhs_eig_val))
+        break
+      lhs_eig_val[,k] <- step$lhs_eig_val
+    }
+
+    st    <- step$state                               # = st if no step decreased A (step_control)
+    gamma <- st$gamma
+    step_length[k]   <- step$t
+    lm_damping[k]    <- step$mu
+    criterion[k + 1] <- st$crit
+    S_hist[k + 1]    <- st$S
+
     # z-update: proximal step of lambda * sum(w * |z|) + sign constraint (prox_signed_weighted_l1());
-    # with sign_constraint = "nonneg" this is pmax(R gamma + u - lambda / rho * w, 0), as before
+    # with sign_constraint = "nonneg" this is pmax(R gamma + u - lambda / rho * w, 0)
     z <- matrix(prox_signed_weighted_l1(as.numeric(R %*% gamma + u_k), lambda_used / rho * weights, sgn),
                 ncol = 1)
-    
+
     # u-update (dual)
     u <- u_k + R %*% gamma - z
-    
+
     # Residuals
     r_norm[k] <- sqrt(sum(((R %*% gamma) - z)^2))
-    #s_norm[k] <- rho * sqrt(sum((D %*% x - (D %*% x_old))^2))
     s_norm[k] <- rho * sqrt(sum((crossprod(R, z - z_k))^2))
-    
-    
+
+
     # Convergence check
-    #if (r_norm[k] < abstol || r_norm[k] / max(1, sqrt(sum(z^2))) < reltol) break
     eps_pri  <- sqrt(d^2) * abstol + reltol * max(sqrt(sum((R %*% gamma)^2)), sqrt(sum(z^2)))
     eps_dual <- sqrt(q) * abstol + reltol * rho * sqrt(sum(crossprod(R, u)^2))
-    
+
     cond = (r_norm[k] < eps_pri && s_norm[k] < eps_dual)
-    #if(verbose && (k > 600))
-    #  print(paste0("\n k ", k, " --- cond:", r_norm[k], " < ", eps_pri , " and ", s_norm[k], " < ", eps_dual, " --- cond = ", cond))
-    
+
     if (cond) break
-    
-    
-    # Updating rule for rho_admm
-    # (Zhu, 2017, An Augmented ADMM Algorithm...)
-    # FIXED: u is the SCALED dual variable, u = y/rho, with y the Lagrange multiplier.
-    # When rho changes, y must stay the same, so u is rescaled by rho_old/rho_new
-    # (Boyd et al., 2011, Distributed Optimization and Statistical Learning via the ADMM,
-    #  Section 3.4.1). Without this, every change of rho doubled/halved the multiplier
-    # and the iterations did not converge.
+
+
+    # Updating rule for rho_admm (Zhu, 2017, An Augmented ADMM Algorithm...)
+    # u is the SCALED dual variable, u = y/rho: when rho changes, u is rescaled by rho_old/rho_new
+    # so that the multiplier y stays the same (Boyd et al., 2011, Section 3.4.1).
     # (step_control = TRUE: rho stays within rho_range * rho_ref; rho_ref is NULL otherwise)
     if(r_norm[k]/eps_pri > 10*s_norm[k]/eps_dual){
       if (is.null(rho_ref) || 2*rho <= rho_range[2] * rho_ref) {
@@ -1703,18 +1618,20 @@ cal_mef_admm <- function(Y, R, RtR = NULL, R_sparse = NULL, vec.r = 0, Delta = 0
         u   <- 2*u
       }
     }
-    
+
   }
-  
+
   return(list(gamma=gamma, z=z, u=u, niter=k,
               gamma.hist = gamma.hist, lhs_eig_val = lhs_eig_val,
-              J = J_k, Jk_eig_val = Jk_eig_val, resids = resids,
+              J = K_k, Jk_eig_val = Jk_eig_val, resids = resids,
               r_norm = r_norm, s_norm = s_norm,
               rho_admm_history = rho_admm_history,
               lambda_used = lambda_used, sign_constraint = sgn,
-              step_control = step_control, jacobian = jacobian,
-              criterion = criterion, step_length = step_length))
+              step_control = step_control, curvature = curvature, jacobian = jacobian,
+              criterion = criterion, S = S_hist,
+              step_length = step_length, lm_damping = lm_damping))
 }
+
 
 
 compute_rmse_mae <- function(cl_res_by_lambda, gamma0, lambda_seq, by_component = FALSE) {
@@ -1944,7 +1861,7 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
                        window = c("expanding", "sliding"), gap = 0,
                        loss_fn = NULL,
                        parallel = FALSE, n_workers = NULL, functions_files = NULL,
-                       step_control = FALSE,
+                       step_control = FALSE, curvature = "exact",
                        jacobian = "exact",
                        sign_constraint = "nonneg",
                        verbose = TRUE, ...) {
@@ -1970,7 +1887,7 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
   # weights : should be TRUE (the default) for this function to do anything meaningful --
   #   with weights = NULL or a fixed vector, every rho_adapt gives an identical
   #   fit, so cv_cal_mef() warns (but still runs) if weights isn't TRUE.
-  # step_control : passed to cal_mef_admm() and to the first-stage mef_gauss_newton() of each fold.
+  # step_control, curvature : passed to cal_mef_admm() and to the first-stage mef_gauss_newton() of each fold.
   # sign_constraint : "nonneg" (default), "none", or a vector of length nrow(Y)^2 with entries 1, 0, -1;
   #   passed to cal_mef_admm() on every job, see there. Checked once before the folds are fitted, so
   #   an invalid value stops here instead of making every job fail. The first-stage fit of each
@@ -2046,7 +1963,7 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
     if (isTRUE(fit_adapt)) {
       gamma_adapt <- tryCatch(
         mef_gauss_newton(Y_train, R = R, RtR = RtR, R_sparse = R_sparse, vec.r = vec.r, Delta = Delta, maxiter = 100,
-                         step_control = step_control, jacobian = jacobian)$gamma,
+                         step_control = step_control, curvature = curvature, jacobian = jacobian)$gamma,
         error = function(e) {
           warning(sprintf("fold %d: mef_gauss_newton() failed (%s); falling back to fit_adapt = FALSE (no adaptive weighting, all rho_adapt identical) for this fold",
                           j, conditionMessage(e)))
@@ -2090,7 +2007,7 @@ cv_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
       do.call(cal_mef_admm, c(list(fd$Y_train, R, RtR, R_sparse, vec.r = vec.r, Delta = Delta, lambda = lam, rho = rho,
                                    fit_adapt = job_fit_adapt, rho_adapt = ra, weight_eps = weight_eps,
                                    damping = damping, maxiter = maxiter, abstol = abstol, reltol = reltol,
-                                   step_control = step_control, jacobian = jacobian,
+                                   step_control = step_control, curvature = curvature, jacobian = jacobian,
                                    sign_constraint = sgn),
                               extra_args)),
       error = function(e) {
@@ -2242,7 +2159,7 @@ bic_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
                         damping = 0, maxiter = 100, maxiter.mef = 100,
                         abstol = 1e-6, reltol = 1e-6,
                         tol_zero = 1e-8,
-                        step_control = FALSE,
+                        step_control = FALSE, curvature = "exact",
                         jacobian = "exact",
                         verbose = TRUE, ...) {
   # Select (lambda, rho_adapt) for cal_mef_admm() by BIC -- the counterpart of cv_cal_mef().
@@ -2254,7 +2171,7 @@ bic_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
   # fit_adapt : as in cal_mef_admm(). If TRUE, the first-stage unpenalised fit is computed
   #   once here and reused for the whole grid.
   # tol_zero  : threshold below which an entry of z counts as zero (for df).
-  # step_control : passed to cal_mef_admm() and to the first-stage mef_gauss_newton().
+  # step_control, curvature : passed to cal_mef_admm() and to the first-stage mef_gauss_newton().
   # jacobian  : passed to cal_mef_admm() and to the first-stage mef_gauss_newton() (see cal_mef_admm()).
   #
   # Returns a list with:
@@ -2282,7 +2199,7 @@ bic_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
     gamma_first_stage <- as.numeric(mef_gauss_newton(Y, R, RtR = RtR, R_sparse = R_sparse,
                                                      vec.r = vec.r, Delta = Delta,
                                                      maxiter = maxiter.mef,
-                                                     step_control = step_control,
+                                                     step_control = step_control, curvature = curvature,
                                                      jacobian = jacobian)$gamma)
     fit_adapt <- gamma_first_stage
   }
@@ -2297,7 +2214,7 @@ bic_cal_mef <- function(Y, R, lambda_grid, rho_adapt_grid,
                    lambda = grid$lambda[g], rho = rho,
                    fit_adapt = fit_adapt, rho_adapt = grid$rho_adapt[g], weight_eps = weight_eps,
                    damping = damping, maxiter = maxiter, abstol = abstol, reltol = reltol,
-                   step_control = step_control, jacobian = jacobian, ...),
+                   step_control = step_control, curvature = curvature, jacobian = jacobian, ...),
       error = function(e) {
         warning(sprintf("lambda %.4g, rho_adapt %.4g: cal_mef_admm() failed (%s)",
                         grid$lambda[g], grid$rho_adapt[g], conditionMessage(e)))

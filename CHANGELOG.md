@@ -5,6 +5,35 @@ Each entry corresponds to one git commit (the title is the commit message).
 
 ---
 
+## 2026-11-30
+
+### 24. `step_control` on the MEF criterion; `cgrou_mef_tools()`, `curvature = "exact" / "H"`
+
+Files: `functions/GrOU_functions_reorganized.R` (`gamma_update()` rewritten, new `cgrou_mef_tools()` replacing `cgrou_ls_tools()`, `mef_gauss_newton()`, `cal_mef_admm()`, `cv_cal_mef()`, `bic_cal_mef()`, `grou_fit_tag()`), `simulation_scripts/GrOU/cGrOU_main.R`, `cGrOU_fit.R`, `cGrOU_plot.R`, `cGrOU_compare.R`.
+
+**Problem.** `step_control = TRUE` minimised a different criterion (least squares `S`, lambda scaled by `n - 1`) with a separate code path, while `step_control = FALSE` minimised `0.5 ||G_n||^2` through `gamma_update()`. The two were different estimators, and `mef_gauss_newton()` and `cal_mef_admm()` did not use the same curvature with `step_control = TRUE`.
+
+**Now.** The criterion is always `0.5 ||G_n||^2` (+ penalty); `step_control` only decides how the step is taken. Every gamma-step comes from `gamma_update()`.
+- `cgrou_mef_tools(Y, R, R_sparse, vec.r, Delta, jacobian)`: `Q`, `Phi`, `G` (estimating function, exact or first-order according to `jacobian`), `J` (its Jacobian, `compute_jac_mat(compute = jacobian)`), `H` (approximation without the residual term), `crit` = `0.5 ||G||^2`, `S` (monitoring only), `state(gamma)`, `curv(state, curvature)`. All include `vec.r` and `R_sparse`.
+- New argument `curvature = c("exact", "H")` in `mef_gauss_newton()`, `cal_mef_admm()`, `cv_cal_mef()`, `bic_cal_mef()`: the matrix `K` of `(K'K + rho R'R) p = -(K'G_n + rho R'(R gamma - z + u))`. `"H"` is used in both sides (J is never computed): same unpenalised estimator (`G_n = 0`), but with `lambda > 0` the fixed point solves `H'G_n + rho R'u = 0`, so the penalised estimate differs from `"exact"`, and the direction need not decrease `||G_n||^2`.
+- `gamma_update(st, K, tools, R, RtR, z_k, u_k, rho, damping, step_control, ...)`: the one function that updates gamma, in both `mef_gauss_newton()` and `cal_mef_admm()`. New signature: it takes the current state (`tools$state(gamma_k)`), the curvature `K` and the tools, and returns the state at the new gamma (`$state`, `$gamma`, `$t`, `$mu`, `$ok`, `$lhs_eig_val`).
+  - Direction: `(K'K + rho R'R + mu I) p = -(K'G_k + rho R'(R gamma_k - z_k + u_k))`, Cholesky. The damping `mu` is now a proper Levenberg-Marquardt term (the step is shrunk towards `gamma_k`; before, gamma was shrunk towards 0). With `damping = 0`, a failed Cholesky now raises the damping to `1e-10 * mean(diag)` instead of staying at 0. Pseudo-inverse fallback now on `p` instead of on `gamma`.
+  - `step_control = FALSE`: full step. `TRUE`: Armijo backtracking on `A = 0.5 ||G_n||^2 + rho/2 ||R gamma - z + u||^2` (trials only need `G_n`), one quadratic refinement, and Levenberg-Marquardt retries (`mu = max(damping, 1e-4 s)`, then `x lm_growth`, `lm_tries` times) before keeping gamma (`ok = FALSE`).
+- `mef_gauss_newton()`: `gamma_init` for both settings; new outputs `stop_reason` (`"step"`, `"gain"`, `"no_descent"`, `"maxiter"`), `criterion` (`0.5 ||G_n||^2`), `S`, `G_norm` (was `grad_norm`), `lm_damping`. Warns when no step decreases `||G_n||^2` without `G_n` being (close to) 0, and when `S` at the end exceeds `S` at the start (possible spurious root: step control on `||G_n||^2` does not prevent it).
+- `cal_mef_admm()`: `scale_by_n = TRUE` always uses `lambda * (nT - 1)^2`; `rho = "auto"` = `trace(K'K) / trace(R'R)`; `rho_range` relative to that (step control only). New outputs `curvature`, `S`, `lm_damping`.
+- `grou_fit_tag()`: new argument `curvature`; suffixes `"_ctrlG"` (step control) and `"_curvH"`. `"_stepctrl"` files are the old least-squares fits; `cGrOU_compare.R` keeps scaling their lambda by `n - 1`.
+
+**Effect on existing results.** `step_control = FALSE` with `curvature = "exact"` reproduces the previous fits (checked below). `step_control = TRUE` is a different estimator from the old one: the lambda grids tuned for it (`cGrOU_main.R`, `GVAR_main.R`, `fMRI_compare_one_session.R`) are on the old scale and need re-tuning.
+
+**Checks** (4-node ring, shared diagonal + 8 free edges, 2000 observations from `c_grou_sim_sampled()`, `Delta` = 0.1 and 1, `vec.r` = 0 and 0.5 I; max abs difference)
+- `mef_gauss_newton(FALSE, "exact")` vs previous code: <= 5e-10. `cal_mef_admm(FALSE, "exact")` vs previous code (lambda = 1e-3 and 1e-6, scale_by_n): <= 6e-11, same zero pattern.
+- `step_control = TRUE, "exact"` vs `FALSE`: same estimates (<= 1.4e-9 in ADMM), fewer ADMM iterations at `Delta = 1` (51 vs 94, 35 vs 42).
+- `curvature = "H"`, unpenalised: same root, but the step rule stops it at `||G_n||` ~ 1e-2 (Delta = 1), 7e-5 from the exact root. Penalised: differs by 6e-3 (Delta 0.1) to 3e-2 (Delta 1), as expected; with `vec.r != 0`, `Delta = 1` the full-step version did not converge in 3000 iterations, and the controlled one needed 437 iterations (11 s) with failed steps.
+- `Delta = 3`: `step_control = FALSE, "H"` breaks down (non-finite `expm`), `TRUE, "H"` converges; `"exact"` converges with both.
+- `cv_cal_mef()` and `bic_cal_mef()` run with `step_control = TRUE, curvature = "H"`.
+
+---
+
 ## 2026-11-20
 
 ### 23. `constrained_mef()`, `compute_jac_mat()`: exact derivative of the matrix exponential

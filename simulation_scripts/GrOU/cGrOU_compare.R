@@ -108,8 +108,9 @@ lambda_scale <- "summed"
 #   "summed"    penalty on the criterion SUMMED over the transitions (unnormalised).
 #               A lambda selected with scale_by_n = TRUE is multiplied by the factor that
 #               cal_mef_admm() applies to it:
-#                 (n.obs.stima - 1)     step_control = TRUE   criterion S (least squares)
-#                 (n.obs.stima - 1)^2   step_control = FALSE  criterion 0.5 ||G_n||^2
+#                 (n.obs.stima - 1)^2   criterion 0.5 ||G_n||^2 (every fit since 2026-11-30)
+#                 (n.obs.stima - 1)     criterion S (least squares): fits ending in "_stepctrl",
+#                                       made with step_control = TRUE before 2026-11-30
 #   "averaged"  penalty on the AVERAGED criterion. A lambda selected with scale_by_n = FALSE
 #               is divided by the same factor.
 rate_log_axes <- TRUE
@@ -236,8 +237,10 @@ compare_one_fit <- function(file) {
   ## lambda on the scale of the plots (see `lambda_scale`): factor applied to the selected
   ## lambda. Fits saved before these settings existed: read from the fit tag.
   scale_by_n   <- if (!is.null(meta$scale_by_n)) isTRUE(meta$scale_by_n) else grepl("_nscaled", fit_tag)
-  step_control <- if (!is.null(meta$step_control)) isTRUE(meta$step_control) else grepl("_stepctrl", fit_tag)
-  n_factor     <- if (step_control) n - 1 else (n - 1)^2          # as in cal_mef_admm()
+  ## "_stepctrl": step control on the least-squares criterion S (code before 2026-11-30), lambda
+  ## scaled by n - 1; every other fit (incl. "_ctrlG", step control on 0.5 ||G_n||^2) by (n - 1)^2
+  ls_criterion <- grepl("_stepctrl", fit_tag)
+  n_factor     <- if (ls_criterion) n - 1 else (n - 1)^2          # as in cal_mef_admm()
   lambda_factor <- switch(lambda_scale,
                           summed   = if (scale_by_n) n_factor else 1,
                           averaged = if (scale_by_n) 1 else 1 / n_factor)
