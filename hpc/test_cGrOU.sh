@@ -9,17 +9,23 @@
 #
 # Design (everything else as in cGrOU_main.R):
 #   - simulates the 50 paths of the s88 network (Delta = 1; a few seconds) -> needs no input data
-#   - fits 2 replicates in parallel on 2 CPUs: CAL with cross-validation over 2 lambda values,
-#     rho_adapt = 1, n.obs.stima = 1000, no step control (step_control = FALSE)
+#   - fits 2 replicates in parallel on 2 CPUs: CAL with cross-validation over
+#     10 lambda values (1e-6 ... 1e-1, log-spaced) x rho_adapt in (0.5, 1, 2),
+#     n.obs.stima = 1000 (the first 1000 observations of the sampled path), step control
+#     (step_control = TRUE). 5 CV folds x 30 grid points + 1 final fit = 151 ADMM fits
+#     per replicate, the 2 replicates in parallel: expect about 1-2 hours (rough guess; the
+#     same grid at n.obs.stima = 10000 took ~1.6 h, the 2-lambda x 1-rho test at
+#     n.obs.stima = 1000 took ~7 min).
 #   - summary tables and plots
-# Everything is written to results_test/, never to results/. Delete it when done:
-#   rm -rf results_test
+# Each job writes to its own folder results_test_<jobid>/ (never to results/), so two test
+# jobs submitted by mistake cannot delete each other's files. Delete them when done:
+#   rm -rf results_test_*
 #
 # The last line of the log says TEST PASSED or TEST FAILED.
 
 #SBATCH --job-name=cGrOU_test
 #SBATCH --partition=shared-cpu          # ADAPT: same partition as hpc/run_cGrOU.sh
-#SBATCH --time=00:13:00
+#SBATCH --time=06:00:00
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=2               # 2 workers: also tests the parallel fit
 #SBATCH --mem-per-cpu=3000              # MB per CPU
@@ -33,15 +39,17 @@ echo "Job $SLURM_JOB_ID on $(hostname), $SLURM_CPUS_PER_TASK CPUs, started $(dat
 echo "Code version: $(git rev-parse --short HEAD 2>/dev/null)"
 echo "R: $(Rscript --version 2>&1)"
 
-out=results_test/GrOU/nodes20_s88/Tsec10000
-rm -rf results_test                     # start from a clean folder every time
+res=results_test_$SLURM_JOB_ID          # one folder per job: duplicate jobs do not collide
+out=$res/GrOU/nodes20_s88/Tsec10000
+echo "Results folder: $res"
+rm -rf "$res"                           # start from a clean folder
 
 Rscript simulation_scripts/GrOU/cGrOU_main.R \
-  results_dir=results_test \
+  results_dir="$res" \
   run_sim=TRUE run_fit=TRUE run_plot=TRUE \
-  fit_method=mef adapt_weights=mef \
-  "lambda_grid=c(1e-4,1e-3)" rho_adapt_grid=1 \
-  step_control=FALSE \
+  fit_method=cal_cv adapt_weights=mef \
+  "lambda_grid=10^seq(-6,-1,length.out=10)" "rho_adapt_grid=c(0.5,1,2)" \
+  step_control=TRUE \
   Bstima=2 n.obs.stima.grid=1000 \
   parallel=TRUE restart_fit=TRUE
 status=$?
