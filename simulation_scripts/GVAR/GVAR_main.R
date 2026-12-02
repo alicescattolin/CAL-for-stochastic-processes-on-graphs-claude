@@ -24,10 +24,10 @@ library(here)
 library(magrittr)
 
 source(here::here("functions/CAL_LS_functions.R"))            # build_basis_nemo()
-#source(here::here("functions/GrOU_functions_reorganized.R"))
+source(here::here("functions/GVAR_functions.R"))
 
 scripts_path <- here::here("simulation_scripts", "GVAR")
-
+results_dir  <- "results"
 
 # COMMAND LINE ---------------------------------------------------------------
 # (nothing to set here; empty when the script is sourced from RStudio)
@@ -74,8 +74,8 @@ run_sim  <- TRUE    # TRUE: the 50 paths of the 88s network (B = 50) are not sim
                     #   88s network (graph_tag = "88s"): Tsec = 10000, D10000, 10 replicates
                     #   70s network (graph_tag = "70s"): Tsec = 10000, D10000 (Delta = 1)
                     #                                    and Tsec = 1000, D1000 (Delta = 0.1)
-run_fit  <- TRUE
-run_plot <- TRUE
+run_fit  <- FALSE
+run_plot <- FALSE
 
 apply_cli(cli_run_settings)
 
@@ -83,12 +83,12 @@ apply_cli(cli_run_settings)
 # SETTING --------------------------------------------------------------------
 
 ## time  ---------------------------------------------------------------------
-nT    <- 1000                                     # number of simulated time points
+nT    <- 10000                                     # number of simulated time points
 
 
 ## graph  --------------------------------------------------------------------
-d <- 10                                           # number of nodes
-graph_tag <- "s80"                                # which network with d nodes (graph_sim.R),
+d <- 20                                           # number of nodes
+graph_tag <- "s88"                                # which network with d nodes (graph_sim.R),
 # named by its sparsity (% of zero entries of W):
 #   "s70"  nodes20_s70_W.csv   120 non-zero entries, 2 to 9 neighbours per node;
 #                              off-diagonal entries of Q: 0.056 to 0.25
@@ -130,8 +130,9 @@ sigmaeps <- 1
 
 
 ## output path ---------------------------------------------------------------
-out_path <- here::here("results", "GVAR", graph_name, paste0("nT", nT))
+out_path <- here::here(results_dir, "GVAR", graph_name)
 dir.create(out_path, recursive = TRUE, showWarnings = FALSE)
+
 
 
 ## save info setting ---------------------------------------------------------
@@ -156,15 +157,13 @@ if (!file.rename(setting_tmp, setting_to_save)) {
 
 B <- 10                           # number of replicates (data file: D.._rep<B>_ysampled.rds)
 
-save_ysim <- FALSE                # TRUE: also save the paths on the fine grid
+save_ysim <- TRUE                # TRUE: also save the paths on the fine grid
                                   # (d x nT doubles per replicate: 1.6 GB each with
                                   #  d = 20, nT = 1e7). Seeds are fixed per replicate,
                                   #  so the paths can always be regenerated.
 
 if (run_sim) {
-  cat("\n SIMULATION and SAMPLE STARTED. \n")
-  source(file.path(scripts_path, "cGrOU_sim.R"))
-  cat("\n SIMULATION and SAMPLE FINISHED. \n")
+  source(file.path(scripts_path, "GVAR_sim.R"))
 }
 
 
@@ -172,19 +171,14 @@ if (run_sim) {
 
 ## estimator -----------------------------------------------------------------
 
-fit_method <- "cal_cv"
-#   "mef"       (a) unpenalised estimator, mef_gauss_newton()
-#   "cal_grid"  (b) penalised estimator, cal_mef_admm() on the full sample for every
-#                   (lambda, rho_adapt) in lambda_grid x rho_adapt_grid.
-#                   One lambda and one rho_adapt = a single fixed-penalty fit.
-#   "cal_cv"    (c) penalised estimator with (lambda, rho_adapt) selected by
-#                   cross-validation, cv_cal_mef(), then refit on the full sample.
-#                   A grid of length 1 is held fixed; if both have length 1 there
-#                   is nothing to select and CV is skipped.
-#   "cal_bic"   (d) penalised estimator with (lambda, rho_adapt) selected by BIC,
-#                   bic_cal_mef(): each pair is fitted once on the full sample and the
-#                   one with the smallest  N log(RSS/N) + df log(N)  is kept.
-#                   About 5 times cheaper than "cal_cv" (no folds, no refit).
+run_fit_ls     <- TRUE
+fit_fit_cls    <- TRUE
+
+
+lambda_grid <- seq(0.1, 10, length.out = 10)
+run_fit_lasso  <- TRUE
+run_fit_classo <- TRUE
+
 
 adapt_weights <- "mef"            # used by (b), (c) and (d)
 #   "mef"     adaptive weights from a first-stage unpenalised fit   -> CAL
