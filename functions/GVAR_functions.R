@@ -109,13 +109,6 @@ least.sq_grad = function(x, A, b){
   2*(t(X) %*% y - t(X) %*% X %*% psi)
 }
 
-g = function(x, lam_loss){
-  lam_loss*sum(abs(x))
-}
-
-g_prox = function(x, threshold){
-  prox_L1(x, threshold = thres_L1)
-}
 
 # proximal of L1 norm
 prox_L1 = function(y, threshold) {
@@ -124,7 +117,7 @@ prox_L1 = function(y, threshold) {
 }
 
 
-# GVAR fitting ----------------------------------------------------------
+# GVAR fitting -- known graph structure ----------------------------------------------------------
 
 gVAR_sampleR <- function(datas, tlag){
 
@@ -268,6 +261,10 @@ gVAR_fit = function(datas, psi0, lap, slag, tlag, type = "eq20"){
   
 }
 
+
+
+
+
 VAR_Sigma_fit <- function(res, tlag){
   
   #   *res*       : [ n x nT ]           matrix    estimated residuals, *n* nodes and *nT* time points
@@ -281,7 +278,7 @@ VAR_Sigma_fit <- function(res, tlag){
 
 
 
-# fitting ---------------------------------------------------------------
+# Constrained VAR fitting (including unknown graph strcuture) ---------------------------------------------------------------
 
 GVAR_Xmat = function(x, R, p = 1) {
   
@@ -734,6 +731,252 @@ VAR_linfit2 = function(x, R, p = 1, Sigma_u_inv,
   #              Sigma = sse, Phi = Phi, Ph0 = Ph0, fixed = fixed)
   
   VAR <- list(data = x, order = p, gamma = gamma_hat, beta = beta, coef = B)
+}
+
+
+
+cv_VAR_CAL_LS <- function(Y, R, lambda_grid, rho_adapt_grid,
+                        weights = NULL, weight_eps = 1e-6,
+                        rho_admm = 1,
+                        min_train, k, step = NULL,
+                        window = c("expanding", "sliding"), gap = 0,
+                        sign_constraint = "none",
+                        solver = "weighted",
+                        abstol = 1e-04,
+                        reltol = 1e-04,
+                        maxiter = 1000,
+                        loss_fn = NULL,
+                        verbose = FALSE){
+  
+  # Cross-validation of the constrained adaptive lasso (CAL) for a VAR(1) fitted by least squares:
+  #   Y_t = Q Y_{t-1} + u_t ,  kappa = vec(Q) = R gamma
+  # in regression form  ybold = Xcov kappa,  ybold = vec(Y_2, ..., Y_nT),  Xcov = Z' (x) I_d,
+  # Z = (Y_1, ..., Y_{nT-1}). Folds are leave-k-out future splits over time; the CV itself is
+  # done by cv_cal_ls_admm() (CAL_LS_functions.R). No refit on the full sample: see fit_VAR_CAL_LS().
+  #
+  # INPUT
+  #   *Y*               [ d x nT ] d-dimensional time series observed over nT time points
+  #   *R*               [ d^2 x q ] basis of the constrained space, vec(Q) = R gamma
+  #   *lambda_grid*     grid of penalties; on the log10 scale
+  #   *rho_adapt_grid*  grid of exponents of the adaptive weights (0 = plain lasso)
+  #   *weights*         [ d^2 x 1 ] initial estimate of vec(Q) used for the adaptive weights.
+  #                     If NULL, it is fitted by least squares on the training set of each fold
+  #                     (vec(Q)_ls = R gamma_ls); if that fails, the fold falls back to no weighting
+  #   *weight_eps*      floor added to |weights| before the negative power (avoids Inf)
+  #   *rho_admm*        ADMM penalty of the augmented lagrangian: a number, or "auto" (see cv_cal_ls_admm())
+  #   *min_train*, *k*, *step*, *window*, *gap* inputs for leave_k_out_future_splits(), in time points
+  #   *sign_constraint* "none" or "nonneg" (every entry of Q = R gamma >= 0)
+  #   *solver*          "weighted" (default, admm_genlasso_w()) or "WD" (W %*% R in ADMM::admm.genlasso()
+  #                     / admm_genlasso_pos()), see cv_cal_ls_admm()
+  #   *loss_fn*         function(beta_hat, A_test, b_test) -> scalar; default: MSE
+  #
+  # OUTPUT
+  #   the output of cv_cal_ls_admm() (best_lambda on the natural scale, i.e. after 10^), where
+  #   splits are row indices of (Xcov, ybold); in addition time_splits, the same splits in time points
+
+  Y <- as.matrix(Y)
+  R <- as.matrix(R)
+  
+  d  = nrow(Y)
+  nT = ncol(Y)
+  
+  if (nrow(R) != d^2) stop("nrow(R) must equal nrow(Y)^2")
+  if (min_train < 2) stop("min_train must be at least 2 (one VAR equation needs two time points)")
+  
+  # build the response and regressors
+  ybold = c(Y[,-1])
+  Z = Y[,1:(nT - 1), drop = FALSE]
+  Xcov = fastmatrix::kronecker.prod(t(Z), diag(d))
+  
+  
+  # create folds
+  time_splits <- leave_k_out_future_splits(nT, min_train, k, step = step, window = window, gap = gap)
+  if (length(time_splits) == 0)
+    stop("No folds produced -- min_train + k (+ gap) is too large relative ",
+         "to ncol(Y). Reduce min_train/k/gap or provide more data.")
+  
+  # time points -> rows of (Xcov, ybold): equation t (response Y_t, covariate Y_{t-1})
+  # occupies rows ((t-2)*d + 1):((t-1)*d).
+  # Training uses the equations whose response and lag are both in the training block;
+  # testing uses every test time point, predicted one step ahead from the observed Y_{t-1}.
+  rows_of <- function(tt) as.integer(unlist(lapply(tt, function(t) ((t - 2) * d + 1):((t - 1) * d))))
+  splits <- lapply(time_splits, function(s) {
+    tr <- s$train_idx
+    list(train_idx = rows_of(tr[(tr - 1) %in% tr]),
+         test_idx  = rows_of(s$test_idx[s$test_idx >= 2]))
+  })
+  
+  
+  ## compute the cv by calling cv_cal_ls_admm() in CAL_LS_functions.R
+  
+  cv_res = cv_cal_ls_admm(A = Xcov, b = ybold, D = R,
+                   lambda_grid = lambda_grid, rho_adapt_grid = rho_adapt_grid,
+                   weights = weights, weight_eps = weight_eps,
+                   rho_admm = rho_admm,
+                   splits = splits,
+                   sign_constraint = sign_constraint,
+                   solver = solver,
+                   abstol = abstol,
+                   reltol = reltol,
+                   maxiter = maxiter,
+                   loss_fn = loss_fn,
+                   verbose = verbose)
+  cv_res$time_splits <- time_splits
+  return(cv_res)
+  
+}
+
+
+
+fit_VAR_CAL_LS <- function(Y, R, lambda, rho_adapt = 1,
+                           weights = NULL, weight_eps = 1e-6,
+                           rho_admm = 1,
+                           sign_constraint = "none",
+                           solver = "weighted",
+                           abstol = 1e-04,
+                           reltol = 1e-04,
+                           maxiter = 1000){
+
+  # Constrained adaptive lasso (CAL) for a VAR(1) fitted by least squares, at ONE
+  # (lambda, rho_adapt), on the whole sample (the counterpart of cv_VAR_CAL_LS() for the final fit):
+  #   Y_t = Q Y_{t-1} + u_t ,  kappa = vec(Q) = R gamma
+  #   minimise 1/2 || ybold - Xcov R gamma ||^2 + lambda || W R gamma ||_1   (optionally s.t. R gamma >= 0)
+  #   W = diag( (|weights| + weight_eps)^(-rho_adapt) ),
+  #   ybold = vec(Y_2, ..., Y_nT),  Xcov = Z' (x) I_d,  Z = (Y_1, ..., Y_{nT-1})
+  # The same problem and the same solvers as one fold of cv_cal_ls_admm(), so that the lambda
+  # selected by cv_VAR_CAL_LS() can be passed as it is.
+  #
+  # INPUT
+  #   *Y*               [ d x nT ] d-dimensional time series observed over nT time points
+  #   *R*               [ d^2 x q ] basis of the constrained space, vec(Q) = R gamma
+  #   *lambda*          penalty, on the NATURAL scale (e.g. best_lambda of cv_VAR_CAL_LS(), which
+  #                     is already after 10^; NOT the log10 scale of lambda_grid)
+  #   *rho_adapt*       exponent of the adaptive weights (0 = plain constrained lasso)
+  #   *weights*         [ d^2 x 1 ] initial estimate of vec(Q) for the adaptive weights.
+  #                     If NULL, the constrained least-squares estimate R gamma_ls on the same sample
+  #   *weight_eps*      floor added to |weights| before the negative power (avoids Inf)
+  #   *rho_admm*        ADMM penalty of the augmented lagrangian: a number, or "auto" =
+  #                     sum(Xtilde^2) / sum(R^2), Xtilde = Xcov R (only affects the speed of the ADMM)
+  #   *sign_constraint* "none" or "nonneg" (every entry of Q = R gamma >= 0)
+  #   *solver*          "weighted" (default): admm_genlasso_w(), splitting z = R gamma with the weights
+  #                     in the threshold; well conditioned for any weights.
+  #                     "WD": penalty matrix W %*% R in ADMM::admm.genlasso() ("none") or
+  #                     admm_genlasso_pos() ("nonneg"); same estimator, but slow / no convergence
+  #                     when the weights span many orders of magnitude (rho_adapt >= 1)
+  #   *abstol*, *reltol*, *maxiter*  ADMM stopping rule
+  #
+  # OUTPUT
+  #   gamma            [ q x 1 ]   estimate of gamma (ADMM x-variable)
+  #   kappa            [ d^2 x 1 ] estimate of vec(Q): the ADMM copy z of R gamma, with exact zeros
+  #                                ("weighted", or "WD" + "nonneg": z / w); for "WD" + "none" R gamma,
+  #                                as ADMM::admm.genlasso returns only x (zeros only approximate)
+  #   Q                [ d x d ]   matrix(kappa, d)
+  #   weights          [ d^2 x 1 ] |initial estimate| used for the adaptive weights
+  #   w                [ d^2 x 1 ] adaptive weights (|weights| + weight_eps)^(-rho_adapt)
+  #   lambda, rho_adapt, sign_constraint, solver   the inputs
+  #   rho_admm         ADMM penalty used (the number, also when "auto")
+  #   niter, converged number of ADMM iterations; FALSE if maxiter was reached
+  #   r_norm, s_norm   primal / dual residual norm per ADMM iteration
+  #   elapsed          elapsed time of this fit (sec), weights included
+
+  t0 <- Sys.time()
+
+  if (!is.character(sign_constraint) || length(sign_constraint) != 1 ||
+      !(sign_constraint %in% c("none", "nonneg")))
+    stop("sign_constraint must be \"none\" or \"nonneg\"")
+  if (length(lambda) != 1 || length(rho_adapt) != 1)
+    stop("lambda and rho_adapt must be single values (use cv_VAR_CAL_LS() for a grid)")
+  if (!(identical(solver, "weighted") || identical(solver, "WD")))
+    stop("solver must be \"weighted\" or \"WD\"")
+  if (!(identical(rho_admm, "auto") || (is.numeric(rho_admm) && length(rho_admm) == 1 && rho_admm > 0)))
+    stop("rho_admm must be a positive number or \"auto\"")
+
+  Y <- as.matrix(Y)
+  R <- as.matrix(R)
+
+  d  = nrow(Y)
+  nT = ncol(Y)
+
+  if (nrow(R) != d^2) stop("nrow(R) must equal nrow(Y)^2")
+  if (nT < 2) stop("Y must have at least two time points")
+  if (!is.null(weights) && length(weights) != d^2)
+    stop("weights must have length nrow(Y)^2 (one per entry of vec(Q))")
+
+  # build the response and regressors (as in cv_VAR_CAL_LS())
+  ybold  = c(Y[,-1])
+  Z      = Y[,1:(nT - 1), drop = FALSE]
+  Xcov   = fastmatrix::kronecker.prod(t(Z), diag(d))
+  Xtilde = Xcov %*% R
+
+  # initial estimate for the adaptive weights
+  if (is.null(weights)) {
+    gamma_ls <- tryCatch(solve(crossprod(Xtilde), crossprod(Xtilde, ybold)),
+                         error = function(e)
+                           stop("constrained least-squares fit for the adaptive weights failed (",
+                                conditionMessage(e), "); give `weights` or use rho_adapt = 0"))
+    weights <- as.numeric(R %*% gamma_ls)
+  }
+  weights <- abs(as.numeric(weights))
+  w  <- (weights + weight_eps)^(-rho_adapt)
+  if (identical(rho_admm, "auto")) rho_admm <- sum(Xtilde^2) / sum(R^2)
+
+  if (solver == "weighted") {
+    f <- admm_genlasso_w(Xtilde, ybold, D = R, w = w, lambda = lambda, rho = rho_admm,
+                         sign_constraint = sign_constraint,
+                         abstol = abstol, reltol = reltol, maxiter = maxiter)
+    gamma <- f$x
+    kappa <- f$z                                 # copy of R gamma with exact zeros
+    niter <- f$niter; converged <- f$converged
+    r_norm <- f$r_norm; s_norm <- f$s_norm
+  } else if (sign_constraint == "nonneg") {
+    Dw <- w * R                                  # = W %*% R, without building W
+    f <- admm_genlasso_pos(Xtilde, ybold, D = Dw, lambda = lambda, rho = rho_admm,
+                           abstol = abstol, reltol = reltol, maxiter = maxiter)
+    gamma <- as.numeric(f$x)
+    kappa <- as.numeric(f$z) / w                 # z is the copy of W R gamma >= 0
+    niter <- f$niter; converged <- f$converged
+    r_norm <- f$r_norm; s_norm <- f$s_norm
+  } else {
+    Dw <- w * R
+    f <- admm.genlasso(Xtilde, ybold, D = Dw, lambda = lambda, rho = rho_admm,
+                       abstol = abstol, reltol = reltol, maxiter = maxiter)
+    gamma <- as.numeric(f$x)
+    kappa <- as.numeric(R %*% gamma)
+    niter <- if (is.null(f$history)) 0L else nrow(f$history)   # no history: lambda ~ 0, LS solution
+    converged <- niter < maxiter
+    r_norm <- f$history$r_norm; s_norm <- f$history$s_norm
+  }
+
+  list(gamma = gamma, kappa = kappa, Q = matrix(kappa, d),
+       weights = weights, w = w,
+       lambda = lambda, rho_adapt = rho_adapt, sign_constraint = sign_constraint, solver = solver,
+       rho_admm = rho_admm,
+       niter = niter, converged = converged, r_norm = r_norm, s_norm = s_norm,
+       elapsed = as.numeric(difftime(Sys.time(), t0, units = "secs")))
+}
+
+
+gvar_fit_tag <- function(estimator, B, n.obs,
+                         adapt_weights = NULL, log10_lambda_grid = NULL, rho_adapt_grid = NULL,
+                         sign_constraint = "none", solver = "weighted") {
+  # File-name tag of one fit configuration of the GVAR MC study (used by GVAR_fit.R).
+  #   *estimator*      "LS", "CLS", "lasso" or "CALcv"
+  #   *B*, *n.obs*     number of replicates fitted, number of observations per fit
+  #   *adapt_weights*, *log10_lambda_grid*, *rho_adapt_grid*, *sign_constraint*, *solver*  only for "CALcv";
+  #                    only the range of the grids enters the tag
+  # e.g. "rep10_nobs1000_CALcv_wLS_loglam0-4_rho0p5-2" (+ "_nonneg", + "_WD")
+  rng <- function(x) {
+    x <- range(x)
+    f <- function(v) gsub("-", "m", gsub("\\.", "p", format(signif(v, 3))))
+    if (x[1] == x[2]) f(x[1]) else paste0(f(x[1]), "-", f(x[2]))
+  }
+  tag <- paste0("rep", B, "_nobs", n.obs, "_", estimator)
+  if (estimator == "CALcv")
+    tag <- paste0(tag, "_w", switch(adapt_weights, ls = "LS", gamma0 = "Gamma0", none = "None"),
+                  "_loglam", rng(log10_lambda_grid), "_rho", rng(rho_adapt_grid),
+                  if (sign_constraint == "nonneg") "_nonneg" else "",
+                  if (solver == "WD") "_WD" else "")
+  tag
 }
 
 

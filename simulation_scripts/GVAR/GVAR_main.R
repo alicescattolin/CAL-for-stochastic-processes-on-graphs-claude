@@ -4,20 +4,20 @@
 # Graph Vector Autoregressive process with unknown graph topology.
 # This script holds ALL the settings and calls, in order:
 #
-#   GVAR_sim.R    simulate B paths on the fine grid and sample them
-#   GVAR_fit.R    fit the model on each replicate (see `fit_method` below)
-#   GVAR_plot.R   summary tables and plots
+#   GVAR_sim.R    simulate B paths of the VAR(1)
+#   GVAR_fit.R    fit the model on each replicate with the estimators switched on in FIT below
+#   GVAR_plots.R  summary tables and plots
 #
 # The three scripts read their settings from the global environment. Each one has
 # defaults, so it can also be run on its own once setting_info.RData exists.
 #
-# Batch use (e.g. on a cluster, see hpc/run_cGrOU.sh). The settings of the sections
-# WHAT TO RUN and FIT can be overridden on the command line as name=value:
+# Batch use (e.g. on a cluster). The settings of the sections WHAT TO RUN and FIT can be
+# overridden on the command line as name=value:
 #
-#   Rscript simulation_scripts/GVAR/GVAR_main.R n.obs.stima.grid=5000 fit_method=cal_grid
+#   Rscript simulation_scripts/GVAR/GVAR_main.R n.obs.stima.grid=5000 run_fit=TRUE
 #
 # A value is read as R code (5000, "c(1000,5000)", TRUE); a plain word is taken as text.
-# The model and simulation settings (Tsec, d, B, ...) cannot be overridden this way: they
+# The model and simulation settings (nT, d, Q, B, ...) cannot be overridden this way: they
 # define which data set is used.
 
 library(here)
@@ -27,7 +27,6 @@ source(here::here("functions/CAL_LS_functions.R"))            # build_basis_nemo
 source(here::here("functions/GVAR_functions.R"))
 
 scripts_path <- here::here("simulation_scripts", "GVAR")
-results_dir  <- "results"
 
 # COMMAND LINE ---------------------------------------------------------------
 # (nothing to set here; empty when the script is sourced from RStudio)
@@ -41,13 +40,15 @@ for (a in commandArgs(trailingOnly = TRUE)) {
   cli[[sub("=.*$", "", a)]] <- if (is.atomic(parsed)) parsed else val
 }
 
-cli_run_settings <- c("run_sim", "run_fit", "run_plot")
-cli_fit_settings <- c("fit_method", "adapt_weights", "scale_by_n", "lambda_grid", "rho_adapt_grid",
-                      "Bstima", "n.obs.stima.grid",
-                      "maxiter.mef", "step_control", "maxiter.cal", "rho_admm", "abstol.cal", "reltol.cal",
+cli_run_settings <- c("run_sim", "run_fit", "run_plot", "results_dir")
+cli_fit_settings <- c("run_fit_ls", "run_fit_cls", "run_fit_lasso", "run_fit_classo",
+                      "lambda_grid_lasso", "lasso_nfolds",
+                      "log10_lambda_grid", "rho_adapt_grid", "adapt_weights", "sign_constraint",
+                      "weight_eps", "Bstima", "n.obs.stima.grid",
+                      "maxiter.cal", "rho_admm", "admm_solver", "abstol.cal", "reltol.cal",
                       "cv_min_train", "cv_k", "cv_window",
                       "parallel", "n_workers", "restart_fit", "save_full_fits",
-                      "plots_per_grid_point")
+                      "plot_estimators")
 
 if (length(setdiff(names(cli), c(cli_run_settings, cli_fit_settings))) > 0)
   stop("Unknown setting(s) on the command line, or setting(s) that cannot be overridden: ",
@@ -63,19 +64,17 @@ apply_cli <- function(settings) {
 
 
 # WHAT TO RUN ----------------------------------------------------------------
-# set to FALSE to skip a step (e.g. to refit with another method on the same
+# set to FALSE to skip a step (e.g. to refit with other estimators on the same
 # simulated data, or to redo the plots only)
 
-run_sim  <- TRUE    # TRUE: the 50 paths of the 88s network (B = 50) are not simulated yet;
-                    # it takes a few seconds. The seeds are fixed per replicate, so running it
-                    # again gives the same paths, and replicates 1-10 are the paths of the
-                    # 10-replicate data set. Set it to FALSE after the first run to skip it.
-                    # Already in results/:
-                    #   88s network (graph_tag = "88s"): Tsec = 10000, D10000, 10 replicates
-                    #   70s network (graph_tag = "70s"): Tsec = 10000, D10000 (Delta = 1)
-                    #                                    and Tsec = 1000, D1000 (Delta = 0.1)
-run_fit  <- FALSE
-run_plot <- FALSE
+run_sim  <- TRUE    # TRUE: simulate the B paths (a few seconds). The seeds are fixed per
+                    # replicate, so running it again gives the same paths. Set it to FALSE
+                    # after the first run to skip it.
+run_fit  <- TRUE
+run_plot <- TRUE
+
+results_dir <- "results"  # top folder of all outputs (relative to the repository root);
+                          # e.g. results_dir=results_test on the command line for test runs
 
 apply_cli(cli_run_settings)
 
@@ -94,7 +93,7 @@ graph_tag <- "s88"                                # which network with d nodes (
 #                              off-diagonal entries of Q: 0.056 to 0.25
 #   "s88"  nodes20_s88_W.csv    50 non-zero entries, 1 to 4 neighbours per node;
 #                              off-diagonal entries of Q: 0.125 to 0.5
-# Each network has its own results folder: results/GrOU/nodes20_s70/ and results/GrOU/nodes20_s88/
+# Each network and nT has its own results folder: results/GVAR/nodes20_s88/nT10000/
 graph_name <- paste0("nodes", d, "_", graph_tag)  # e.g. "nodes20_s88"
 W <- read.csv2(here::here("simulation_scripts", "graph", paste0(graph_name, "_W.csv")),
                sep = ",", dec = ".")
@@ -108,7 +107,7 @@ Q <- theta0[2] * diag(d) + theta0[1] * Wbar
 
 max_eigen_dyn_mat <- eigen(Q, only.values = TRUE)$values %>%
   Mod() %>%
-  max()
+  max()                                           # < 1: stationary VAR(1)
 
 
 ## constraints matrix --------------------------------------------------------
@@ -130,7 +129,7 @@ sigmaeps <- 1
 
 
 ## output path ---------------------------------------------------------------
-out_path <- here::here(results_dir, "GVAR", graph_name)
+out_path <- here::here(results_dir, "GVAR", graph_name, paste0("nT", nT))
 dir.create(out_path, recursive = TRUE, showWarnings = FALSE)
 
 
@@ -153,14 +152,12 @@ if (!file.rename(setting_tmp, setting_to_save)) {
 #load(setting_to_save)
 
 
-# SIMULATION and SAMPLE ------------------------------------------------------
+# SIMULATION -----------------------------------------------------------------
 
-B <- 10                           # number of replicates (data file: D.._rep<B>_ysampled.rds)
+B <- 3                           # number of replicates (data file: rep<B>_ysim.rds)
 
-save_ysim <- TRUE                # TRUE: also save the paths on the fine grid
-                                  # (d x nT doubles per replicate: 1.6 GB each with
-                                  #  d = 20, nT = 1e7). Seeds are fixed per replicate,
-                                  #  so the paths can always be regenerated.
+save_ysim <- TRUE                 # TRUE: save the paths (d x nT doubles per replicate:
+                                  # 1.6 MB each with d = 20, nT = 1e4). Needed by GVAR_fit.R.
 
 if (run_sim) {
   source(file.path(scripts_path, "GVAR_sim.R"))
@@ -169,106 +166,81 @@ if (run_sim) {
 
 # FIT ------------------------------------------------------------------------
 
-## estimator -----------------------------------------------------------------
+## estimators ----------------------------------------------------------------
+# see GVAR_fit.R; each one is saved in its own file <out_path>/rep<Bstima>_nobs<n>_<estimator>....rds
 
-run_fit_ls     <- TRUE
-fit_fit_cls    <- TRUE
+run_fit_ls     <- TRUE            # (a) unconstrained least squares                MTS::VAR()
+run_fit_cls    <- TRUE            # (b) constrained least squares, vec(Q) = R gamma VAR_linfit2()
+run_fit_lasso  <- TRUE            # (c) unconstrained lasso, blocked CV             glmnet::cv.glmnet()
+run_fit_classo <- TRUE            # (d) constrained adaptive lasso, future CV + refit
+                                  #                                 cv_VAR_CAL_LS() + fit_VAR_CAL_LS()
 
 
-lambda_grid <- seq(0.1, 10, length.out = 10)
-run_fit_lasso  <- TRUE
-run_fit_classo <- TRUE
+## (c) lasso -----------------------------------------------------------------
+
+lambda_grid_lasso <- NULL         # NULL: glmnet's own lambda path (100 values, on glmnet's scale
+                                  # 1/(2N) RSS + lambda ||vec(Q)||_1). Or a vector of lambdas.
+lasso_nfolds      <- 10           # blocked CV: contiguous blocks of time points
 
 
-adapt_weights <- "mef"            # used by (b), (c) and (d)
-#   "mef"     adaptive weights from a first-stage unpenalised fit   -> CAL
-#   "gamma0"  adaptive weights from the true parameter              -> oracle CAL
-#   "none"    no adaptive weights (fit_adapt = FALSE)               -> plain lasso;
-#             rho_adapt_grid is ignored
+## (d) constrained adaptive lasso ----------------------------------------------
 
-scale_by_n <- TRUE                # scale on which lambda_grid is given, used by (b), (c) and (d)
-#   TRUE   lambda is the penalty on the AVERAGED criterion. The fit multiplies it by
-#          (n.obs.stima - 1)^2 (step_control = FALSE, estimating function G_n) or by
-#          (n.obs.stima - 1) (step_control = TRUE, least-squares criterion S), which gives
-#          exactly the same estimator as before; only the labelling of lambda changes, so that
-#          one grid means the same thing for every n.obs.stima (and in every CV fold).
-#   FALSE  lambda is the penalty on the summed estimating function (as in the first runs):
-#          the same lambda is a weaker penalty in a longer sample.
-
-lambda_grid    <- 10^(seq(-6, -1.5, length.out = 10)) # Delta = 1, step_control = TRUE, scale_by_n = TRUE
-# 1e-6, 3.2e-6, 1e-5, 3.2e-5, 1e-4, 3.2e-4, 1e-3, 3.2e-3, 1e-2, 3.2e-2 (half a decade apart).
-# This grid was tuned on the 70s network (graph_tag = "70s"); it is kept for the 88s one,
-# where it has not been tuned: check in *_selected.csv that the selected lambda is not at an
-# end of the grid.
-# 70s network: the last two values are for n.obs.stima = 1000; with the 8-value grid below,
-# CV selected its largest lambda (3.2e-3) in 7 of 10 replicates. At n.obs.stima = 5000 and
-# 10000 the 8-value grid was enough (selected lambda between 3.2e-6 and 1e-3):
-# lambda_grid    <- 10^(seq(-6, -2.5, length.out = 8))
-#
-# How the first 8 values were chosen:
-# Empirical choice, from replicate 1 only:
-#   - the fit goes from almost all edges kept (1e-5) to an empty graph (1e-2) at
-#     n.obs.stima = 1000 and 10000;
-#   - lower end: the BIC selection at n.obs.stima = 10000 stopped at 1e-5, the smallest value
-#     of 10^seq(-5, -3), so 1e-6 and 3.2e-6 are added;
-#   - upper end: in a test at n.obs.stima = 1000 with rho_adapt = 1 and 2 the CV error was
-#     smallest at 1e-3, so 3.2e-3 was added (not enough for rho_adapt = 0.5, see above).
-# The same grid is used for every n.obs.stima: check in *_selected.csv that the selected
-# lambda is not at an end of the grid.
-#
-# grids of the earlier runs (step_control = FALSE, Delta = 0.1):
-# lambda_grid    <- 10^(seq(-7, -5, length.out = 5))  # scale_by_n = TRUE; on the summed scale
-#                                                     # 0.1 ... 10 at n.obs.stima = 1000,
-#                                                     # 2.5 ... 250 at 5000, 10 ... 1000 at 10000
-# lambda_grid    <- 10^(seq(-1, 1, length.out = 5))   # grid of the first runs, with scale_by_n = FALSE
-# lambda_grid    <- 1e-6                               # single value
+log10_lambda_grid <- seq(-5, 4, length.out = 3)
+# LOG10 scale: the penalties are 10^log10_lambda_grid, on the scale of the criterion
+# 1/2 ||ybold - Xcov R gamma||^2 + lambda ||W R gamma||_1 (summed over the d (n.obs.stima - 1)
+# equations, NOT averaged), so the same lambda is a weaker penalty in a longer sample.
+# 0.1 ... 1e4, half a decade apart. Range chosen from the test run (d = 20, s88, n.obs.stima = 1000,
+# 2 replicates: CV selected lambda = 3.16 with rho_adapt = 1); not tuned for larger n.obs.stima,
+# where the same penalty needs a larger lambda. GVAR_fit.R warns if the selected lambda is at
+# an end of the grid.
 
 rho_adapt_grid <- c(0.5, 1, 2)
-# rho_adapt_grid <- c(2, 4, 10)
 # rho_adapt_grid <- 1                                  # single value
+
+adapt_weights <- "ls"
+#   "ls"      adaptive weights from the constrained LS fit on the same sample  -> CAL
+#   "gamma0"  adaptive weights from the true parameter                         -> oracle CAL
+#   "none"    no adaptive weights (rho_adapt = 0)                              -> plain constrained lasso;
+#             rho_adapt_grid is ignored
+
+sign_constraint <- "none"
+#   "none"    no sign constraint                     (ADMM::admm.genlasso)
+#   "nonneg"  every entry of Q = R gamma is >= 0     (admm_genlasso_pos(); exact zeros in Qhat)
+
+weight_eps <- 1e-6                # floor added to |weights| before the power -rho_adapt
 
 
 ## sample used in the fit ----------------------------------------------------
 
-Bstima <- 50                      # number of replicates to fit (<= B)
+Bstima <- B                       # number of replicates to fit (<= B)
 
 n.obs.stima.grid <- c(1000, 5000, 10000)  # number of observations used in the fit;
                                           # the fit (and plots) are repeated for each value
 
 
-## algorithm -----------------------------------------------------------------
+## algorithm (d) ---------------------------------------------------------------
 
-maxiter.mef <- 100                # Gauss-Newton iterations (unpenalised / first stage)
-step_control <- TRUE              # how gamma is updated, in all four methods
-#   FALSE  original algorithm: full Newton-type step on the estimating function G_n; the
-#          penalised criterion is 0.5 ||G_n||^2 + lambda * penalty. Fine at Delta = 0.1,
-#          diverges at Delta = 1.
-#   TRUE   Gauss-Newton with step control on the least-squares criterion S (see
-#          mef_gauss_newton() and cal_mef_admm()); the penalised criterion is
-#          S + lambda * penalty. Needed at Delta = 1. Files end in "_stepctrl".
-#          - unpenalised fit: at Delta = 0.1 it differs from the original one by about 1% of
-#            its estimation error;
-#          - penalised fits: a DIFFERENT estimator, and lambda has another scale. With
-#            scale_by_n = TRUE use a grid around
-#              lambda_grid <- 10^(seq(-5.5, -3.5, length.out = 5))    # Delta = 0.1
-#              lambda_grid <- 10^(seq(-6, -2.5, length.out = 8))      # Delta = 1
-#            (ranges where the sparsity changes on replicate 1; not tuned further)
+admm_solver <- "weighted"         # ADMM splitting (same estimator, see cv_cal_ls_admm()):
+#   "weighted"  z = R gamma, weights in the threshold (admm_genlasso_w()): converges for any weights
+#   "WD"        penalty matrix W %*% R in ADMM::admm.genlasso() / admm_genlasso_pos(): with
+#               least-squares weights and rho_adapt >= 1 it did not converge in 1000 iterations
+#               in the test run (weights spanning up to 12 orders of magnitude). Files end in "_WD".
 maxiter.cal <- 1000               # ADMM iterations
-rho_admm    <- "auto"             # initial ADMM penalty parameter: a number, or "auto" =
-                                  # trace(J'J) / trace(R'R) at the starting value (trace(H) /
-                                  # trace(R'R) with step_control = TRUE). It only affects the
-                                  # speed of the ADMM, not the estimate.
+rho_admm    <- "auto"             # ADMM penalty parameter: a number, or "auto" =
+                                  # sum(Xtilde^2) / sum(R^2), Xtilde = (Z' x I_d) R, on each
+                                  # training set / sample. It only affects the speed of the
+                                  # ADMM, not the estimate.
 abstol.cal  <- 1e-6               # ADMM tolerances, used in CV fits and final fits
 reltol.cal  <- 1e-6
 
 
-## cross-validation (only "cal_cv") ------------------------------------------
+## cross-validation (d) ------------------------------------------------------
 # leave-k-out future splits, see leave_k_out_future_splits()
 
-cv_min_train <- NULL              # width of the first training block
-cv_k         <- NULL              # size of each test block
+cv_min_train <- NULL              # width of the first training block (time points)
+cv_k         <- NULL              # size of each test block (time points)
 cv_window    <- "expanding"       # or "sliding"
-# NULL = same proportions for every n.obs.stima (5 folds), set in cGrOU_fit.R:
+# NULL = same proportions for every n.obs.stima (5 folds), set in GVAR_fit.R:
 #   min_train = n.obs.stima / 2,  k = n.obs.stima / 10
 #   e.g. 1000 -> 500, 100;  5000 -> 2500, 500;  10000 -> 5000, 1000
 
@@ -279,16 +251,18 @@ parallel         <- TRUE          # fit the replicates in parallel (future::mult
 n_workers        <- as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", unset = "10"))
                                   # in a Slurm job: the CPUs given to the job (--cpus-per-task);
                                   # otherwise 10. Never more workers than replicates are started.
-restart_fit      <- FALSE         # FALSE: if a run with the same settings was interrupted, continue
+restart_fit      <- TRUE         # FALSE: if a run with the same settings was interrupted, continue
                                   #        it (each replicate is saved as soon as it is done);
                                   # TRUE : always start from scratch
-save_full_fits   <- FALSE         # TRUE: keep gamma.hist, resids and J of every ADMM fit
-                                  # (large: 2 x q x maxiter doubles per fit)
+save_full_fits   <- FALSE         # TRUE: keep the ADMM residual histories r_norm, s_norm
+                                  # of every CV and final fit (d)
 
 
-## plots ---------------------------------------------------------------------
+# PLOTS ----------------------------------------------------------------------
+# GVAR_plots.R reads the results of the settings above (same Bstima, n.obs.stima and CAL
+# settings); estimators without a results file are skipped
 
-plots_per_grid_point <- TRUE      # "cal_grid": one set of plots per (lambda, rho_adapt)
+plot_estimators <- c("LS", "CLS", "lasso", "CALcv")   # which estimators to summarise and compare
 
 
 ## command line overrides ----------------------------------------------------
@@ -299,7 +273,7 @@ apply_cli(cli_fit_settings)
 ## run -----------------------------------------------------------------------
 
 t0 <- Sys.time()
-cat(sprintf("\n Started:  %s\n", format(t0, "%Y-%m-%d %H:%M:%S")))
+cat(sprintf("\n FIT STARTED:  %s\n", format(t0, "%Y-%m-%d %H:%M:%S")))
 
 for (ns in n.obs.stima.grid) {
   cat(paste0("\n ================ n.obs.stima = ", ns, "  ================\n"))
@@ -307,29 +281,21 @@ for (ns in n.obs.stima.grid) {
   n.obs.stima <- ns
 
   if (run_fit) {
+    
     cat("\n FIT STARTED. \n")
-    source(file.path(scripts_path, "cGrOU_fit.R"))
+    source(file.path(scripts_path, "GVAR_fit.R"))
     cat("\n FIT FINISHED. \n")
   }
 
-  if (run_plot)
-    source(file.path(scripts_path, "cGrOU_plot.R"))
+  if (run_plot) {
+    cat("\n PLOTS STARTED. \n")
+    source(file.path(scripts_path, "GVAR_plots.R"))
+    cat("\n PLOTS FINISHED. \n")
+  }
 }
 
-if (parallel) future::plan(future::sequential)    # release the workers
+if (run_fit && parallel) future::plan(future::sequential)    # release the workers
 
 t1 <- Sys.time()
-cat(sprintf("\n Finished: %s\n", format(t1, "%Y-%m-%d %H:%M:%S")))
-
-
-# To compare several settings in one go, wrap the loop above, e.g.
-#
-# for (f in c(1/100, 1/1000)) {            # sampling frequencies (needs run_sim per f)
-#   sampling_freq_on_sim <- f
-#   source(file.path(scripts_path, "cGrOU_sim.R"))
-#   for (ns in n.obs.stima.grid) { ... }
-# }
-
-
-## VAR -----------------------------------------------------------------------
-
+cat(sprintf("\n Finished: %s (%.2f minutes)\n", format(t1, "%Y-%m-%d %H:%M:%S"),
+            as.numeric(difftime(t1, t0, units = "mins"))))

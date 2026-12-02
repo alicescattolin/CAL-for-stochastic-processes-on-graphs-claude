@@ -54,7 +54,7 @@ for(i in 1:B){
 
 dat = lapply( 1:B,
               function(i)
-                dat[[i]] - matrix(rep(colMeans(dat[[i]]), nT), ncol = d, byrow = nT) )
+                dat[[i]] - matrix(rep(colMeans(dat[[i]]), nT), ncol = d, byrow = TRUE) )
 
 chunck_elapsed <- difftime(Sys.time(), chunck_t0, units = "secs")
 cat(sprintf("\n=== GVAR paths simulation finished: %.2f seconds ===\n",

@@ -1,7 +1,92 @@
 # Changelog
 
-Log of code changes for the GrOU / CAL simulation study. Newest entry first.
+Log of code changes for the GrOU / GVAR / CAL simulation studies. Newest entry first.
 Each entry corresponds to one git commit (the title is the commit message).
+
+---
+
+## 2026-12-02
+
+### 27. GVAR Monte Carlo study: `GVAR_fit.R` and `GVAR_plots.R`, `GVAR_main.R` completed
+
+Files: `simulation_scripts/GVAR/GVAR_fit.R` (new), `GVAR_plots.R` (new), `GVAR_main.R`, `GVAR_sim.R`.
+
+Same structure as the cGrOU study: `GVAR_main.R` holds all the settings and calls `GVAR_sim.R`, `GVAR_fit.R`, `GVAR_plots.R` for each value of `n.obs.stima.grid`. Model: `Y_t = Q Y_{t-1} + u_t`, `kappa = vec(Q) = R gamma`.
+
+**`GVAR_fit.R`.** Four estimators, each switched on with `run_fit_ls`, `run_fit_cls`, `run_fit_lasso`, `run_fit_classo`, each saved in its own file `<out_path>/rep<Bstima>_nobs<n>_<estimator>[...].rds` (`gvar_fit_tag()`):
+- `"LS"`: unconstrained least squares, `MTS::VAR(p = 1, include.mean = FALSE)` (the paths are demeaned).
+- `"CLS"`: constrained least squares, `VAR_linfit2(..., Sigma_u_inv = diag(d), version = 2)`.
+- `"lasso"`: unconstrained lasso on the `d^2` entries, `glmnet::cv.glmnet()` with glmnet's own lambda path, `intercept = FALSE`, blocked CV (`lasso_nfolds` contiguous blocks of time, the `d` equations of one time point in the same fold); final fit = full-sample path at `lambda.min`.
+- `"CALcv"`: `cv_VAR_CAL_LS()` over (`log10_lambda_grid`, `rho_adapt_grid`), then `fit_VAR_CAL_LS()` on the whole replicate at the selected pair. `adapt_weights`: `"ls"` (constrained LS weights), `"gamma0"` (oracle), `"none"` (`rho_adapt = 0`). `sign_constraint`, `admm_solver`, `rho_admm` (`"auto"` by default), `maxiter.cal`, `abstol.cal`, `reltol.cal`. CV folds as in cGrOU: `min_train = n / 2`, `k = n / 10` (5 folds) unless `cv_min_train`, `cv_k` are set. With a single (lambda, rho_adapt) the CV is skipped.
+- Every file: `kappahat` (d^2 x Bstima), `gammahat` (q x Bstima, constrained estimators), `fits`, per-replicate `times`, `time_avg`, `meta` (settings, workers, `elapsed_total`, `sessionInfo()`). `lasso` adds `best_lambda`, `lambda_1se`; `CALcv` adds `best_lambda`, `best_rho_adapt`, `niter`, `converged`, `rho_admm`, `elapsed_cv`, `elapsed_fit`. ADMM residual histories only with `save_full_fits = TRUE`.
+- Replicates run through `run_mc_fits()` (from `GrOU_functions_reorganized.R`): `future::multisession` with `n_workers` (Slurm CPUs if set), per-replicate checkpoints and `restart_fit` as in `cGrOU_fit.R`, progress line per replicate in batch runs. A failed replicate is stored as NA. Warnings if a final CAL fit reaches `maxiter.cal` or the selected lambda is at an end of the grid.
+
+**`GVAR_plots.R`.** Same plots and aesthetics as `cGrOU_plot.R` (`box_gammahat()`, `box_gammahat_lambda()`, `pmat2_zeroes()`, `grou_summary()`, `support_recovery_rates()`), with the estimators in place of the grid points. Reads the files of the current settings and skips the estimators without one (`plot_estimators` chooses which).
+- Per estimator: boxplots of gammahat and thetahat (network, momentum), and the zero-pattern plot for `lasso` and `CALcv`. For `LS` and `lasso`, gammahat is the projection of kappahat on span(R); thetahat comes from `mat_to_par()`. The subtitle is `n.obs`, `n.rep` (the "Delta" of the GrOU plots is dropped).
+- Across estimators: thetahat, squared error `||kappahat - kappa0||^2` per replicate, and gammahat if `q <= 30`.
+- Tables: `<summary_tag>_summary.csv` (one row per estimator: bias / MSE of theta, MSE of gamma and kappa, support recovery, ADMM iterations and share at `maxiter`, time), `<summary_tag>_time.csv` (mean / median / max time per replicate, CV and final fit apart for CAL), `<CAL tag>_selected.csv`, `<CAL tag>_cv.csv` and `_cv_curve.pdf` (mean CV error over the grid, how often each pair was selected), `<lasso tag>_selected.csv`.
+
+**`GVAR_main.R`.**
+- Calls `GVAR_fit.R` and `GVAR_plots.R` (was `cGrOU_fit.R`, `cGrOU_plot.R`); command-line overrides `name=value` for the sections WHAT TO RUN and FIT (unknown names stop with an error), new `results_dir`.
+- Output folder `results/GVAR/<graph>/nT<nT>/`, as the default of `GVAR_sim.R`.
+- New settings: `lambda_grid_lasso`, `lasso_nfolds`, `log10_lambda_grid` (log10 scale, `seq(-1, 4, length.out = 11)`), `adapt_weights`, `sign_constraint`, `admm_solver`, `weight_eps`, `plot_estimators`, computation settings as in `cGrOU_main.R`. Removed the cGrOU-specific settings and comments (`step_control`, `scale_by_n`, MEF).
+- Bugs fixed: `fit_fit_cls` (typo of `run_fit_cls`); `Bstima = 50` with `B = 10` replicates (now `Bstima <- B`); two conflicting `lambda_grid` definitions; `GVAR_fit.R` read the list of paths instead of its `$y_sim` element.
+
+**`GVAR_sim.R`.** `byrow = nT` replaced by `byrow = TRUE` in the demeaning (same result).
+
+**Checks** (d = 20, s88 network, nT = 10000; cloud test machine)
+- Full runs of `GVAR_main.R` (simulation, all four fits, plots): `n.obs.stima.grid = c(300, 500)`, 3 replicates, 2 parallel workers, 1 min 49 s; `n.obs.stima = 500` with 4 replicates; plots only; CAL only with `adapt_weights = "none"`, `sign_constraint = "nonneg"`, sequential; a single (lambda, rho_adapt) (CV skipped). All tables and 13 plots per sample size written, no errors.
+- Squared error of Qhat, n.obs.stima = 500, 4 replicates: LS 0.55, CLS 0.50, lasso 0.19, CALcv 0.13. n.obs.stima = 1000: true zeros set exactly to 0 by CALcv ~296 / 330, lasso ~237 / 330.
+- Time per replicate (one CPU): n.obs.stima = 1000: LS 0.6 s, CLS 1.9 s, lasso 7 s, CALcv 23 s; 5000: 0.6 s, 6.4 s, 57 s, 98 s.
+- At n.obs.stima = 5000 the CV curve is flat and selected lambda = 0.1 (lower end of the grid) with rho_adapt = 2: the grid is not tuned for the larger samples.
+
+**Requirements.** `MTS`, `glmnet`, `tsDyn`, `fastmatrix` (and `ADMM` for `admm_solver = "WD"`) are not in `hpc/install_packages.R`. `Xcov` is dense, `d (n - 1) x d^2` (640 MB at n = 10000, per worker, plus copies in the CV).
+
+---
+
+### 26. `GVAR_functions.R`: `cv_VAR_CAL_LS()` and `fit_VAR_CAL_LS()`, adaptive constrained lasso for a VAR(1)
+
+Files: `functions/GVAR_functions.R`.
+
+VAR(1) in regression form: `ybold = Xcov kappa`, `ybold = vec(Y_2, ..., Y_nT)`, `Xcov = Z' (x) I_d`, `Z = (Y_1, ..., Y_{nT-1})`, `kappa = vec(Q) = R gamma`. `Y` is `d x nT`.
+
+- `cv_VAR_CAL_LS(Y, R, lambda_grid, rho_adapt_grid, weights, weight_eps, rho_admm, min_train, k, step, window, gap, sign_constraint, solver, ...)` (written as `fit_VAR_CAL_LS()`, renamed): leave-k-out future CV (`leave_k_out_future_splits()`), done by `cv_cal_ls_admm()`. The splits are in time points; equation `t` is rows `((t-2) d + 1):((t-1) d)`. Training uses the equations whose response and lag are both in the training block (matters for `window = "sliding"`); testing predicts every test time point one step ahead from the observed `Y_{t-1}`. Output: that of `cv_cal_ls_admm()` plus `time_splits`.
+  Fixed in the first version: duplicated argument `loss_fn` (the whole file did not parse); `Z = Y[1:(nT-1), ]` took rows instead of time points; `R` applied twice (`A = Xcov %*% R` with `D = R`); `cal_ls_admm` and `weights_eps` typos; the `weights == 0` check (fails on `NULL` and on vectors in R >= 4.3); time splits passed as row indices. New: `Y <- as.matrix(Y)`, `min_train >= 2` check, header.
+- `fit_VAR_CAL_LS(Y, R, lambda, rho_adapt, weights, weight_eps, rho_admm, sign_constraint, solver, abstol, reltol, maxiter)` (new): the same problem at one (lambda, rho_adapt) on the whole sample, for the final fit. `lambda` on the natural scale (`best_lambda` of the CV). `weights = NULL`: constrained LS estimate on the same sample. Returns `gamma`, `kappa` (the ADMM copy of `R gamma`, exact zeros), `Q`, `weights`, `w`, `niter`, `converged`, `r_norm`, `s_norm`, `rho_admm`, `elapsed`.
+- `gvar_fit_tag()` (new): file tag of a GVAR fit, e.g. `rep10_nobs1000_CALcv_wLS_loglamm1-4_rho0p5-2` (+ `_nonneg`, + `_WD`).
+- Removed `g()` and `g_prox()`: they clashed with the functions of the same name in `CAL_LS_functions.R` (whichever file was sourced last won) and `g_prox()` used an undefined `thres_L1`.
+
+**Checks** (5-node network, `nT = 400`; 20-node s88 network)
+- `fit_VAR_CAL_LS()` with lambda ~ 0, `rho_adapt = 0` = constrained LS of `VAR_linfit2()` (max abs difference 1e-6).
+- Fit on the training block of a fold reproduces the CV error of that fold (`"weighted"`: relative difference <= 1e-7; `"nonneg"`: equal).
+- Row mapping: test rows = `Y[, test times]`, lags = `Y[, test times - 1]`; expanding and sliding windows with gap.
+- With the selected (lambda, rho_adapt): exact zero pattern recovered (14 / 14 zeros, 5 nodes), `max |Qhat - Q|` 0.03.
+
+---
+
+### 25. `cv_cal_ls_admm()`: CV of the constrained adaptive lasso over (lambda, rho_adapt); new ADMM solver `admm_genlasso_w()`
+
+Files: `functions/CAL_LS_functions.R`.
+
+**`admm.genlasso.cv()` rewritten and renamed `cv_cal_ls_admm()`.** Problem `1/2 ||b - A D gamma||^2 + lambda ||W D gamma||_1` (optionally `D gamma >= 0`), `W = diag((|weights| + weight_eps)^(-rho_adapt))`; (lambda, rho_adapt) selected jointly. Structure and output as `cv_cal_mef()`.
+- Arguments: `lambda_grid` (log10 scale), `rho_adapt_grid`, `weights` (NULL: constrained LS on each training set; if it fails, the fold has no weighting, with a warning), `weight_eps`, `rho_admm` (number or `"auto"` = `sum((A D)_train^2) / sum(D^2)` per fold), `nfolds` or `splits` (list of `train_idx` / `test_idx`, e.g. from `leave_k_out_future_splits()`), `sign_constraint` (`"none"` default / `"nonneg"`, checked), `solver`, `abstol`, `reltol` (default 1e-4), `maxiter`, `loss_fn` (default `my.mse`), `verbose`. `foldid` and `alpha` removed. Messages if `nfolds > n`; stops if every fit fails.
+- Output: `lambda_grid`, `rho_adapt_grid`, `param_grid`, `errors` (fold, lambda, rho_adapt, error), `summary` (mean_error, se_error, n_valid), `best_lambda`, `best_rho_adapt` (natural scale), `splits`, `sign_constraint`, `solver`, `rho_admm` (per fold), `r_norm` / `s_norm` (`[[fold]][[rho_adapt]][[lambda]]`). No refit.
+- Fixed with respect to `admm.genlasso.cv()`: the returned coefficients were those of the last fold and the largest lambda, not of the selected lambda; a sparse `D` (`build_basis_nemo()`) failed in `ADMM::admm.genlasso` (`is.matrix` check); `foldid` with a number of folds different from `nfolds` gave `NaN` CV errors or ignored folds; the non-negative fit computed the CV loss from `x` instead of the feasible `z`.
+- `solver = "weighted"` (default): `admm_genlasso_w()`; `A'A`, `A'b` and the Cholesky factor computed once per fold and reused over the grid. `solver = "WD"`: the penalty matrix `W %*% D` in `ADMM::admm.genlasso()` / `admm_genlasso_pos()`, as before.
+
+**`admm_genlasso_w()` (new).** ADMM for `1/2 ||b - A x||^2 + lambda sum_i w_i |(D x)_i|` (optionally `D x >= 0`) with the splitting `z = D x`: the weights enter only the z-update as a threshold `lambda w_i / rho`, so the x-update matrix `A'A + rho D'D` does not depend on them. Same estimator as `W %*% D`, but with least-squares weights the entries of `W` span up to 12 orders of magnitude (rho_adapt = 2), the `W %*% D` splitting is ill conditioned and no single `rho` makes it converge. Returns `x`, `z` (exact zeros), `u`, `niter`, `converged`, `r_norm`, `s_norm`; optional precomputed `AtA`, `Atb`, `Qchol`.
+
+**`admm_genlasso_pos()`.** Output `converged` and a warning at `maxiter`; `D %*% x` computed once per iteration; `x_old` and `alpha` removed; stopping tolerances with the right dimensions (`eps_pri` with `sqrt(nrow(D))`, `eps_dual` with `sqrt(ncol(D))`, were swapped).
+
+`my.mse()` moved up with the other loss functions; file header.
+
+**Effect on existing results.** Calls of `admm.genlasso.cv()` must be renamed and adapted (none in the repository). The CAL estimates themselves do not depend on the solver.
+
+**Checks**
+- `admm_genlasso_pos()`: KKT conditions at convergence (stationarity <= 7e-5, `Dx = z` <= 3e-4, dual = lambda on the support); `D = I`: equal to a non-negative lasso by coordinate descent (5e-7).
+- `admm_genlasso_w()` vs the `W %*% D` splitting run to convergence (60000 iterations), 20-node VAR, n = 1000: max abs difference <= 7e-5, rho_adapt 0.5 to 2, with 38 to 335 iterations at one automatic `rho`; the `W %*% D` splitting at rho_adapt >= 1 did not converge in 1000 iterations for any `rho` in 0.16 to 2000.
+- `cv_cal_ls_admm()`: hand-recomputed CV cells equal the stored errors (both solvers, both sign constraints, random folds and future splits); `rho_adapt_grid = 0` reproduces the non-adaptive CV; invalid `splits`, `solver`, `rho_admm`, `sign_constraint`, `weights` stop with an error.
+- CV of a 20-node VAR, n = 1000, 11 lambda x 3 rho_adapt: 458 s with `"WD"` (most fits at `maxiter`), 22 s with `"weighted"`.
 
 ---
 
